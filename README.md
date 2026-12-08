@@ -3,8 +3,29 @@
 Telegram-клиент на Go + Wails 3 (в разработке).
 
 Репозиторий начинается с CI для **TDLib**: собираем актуальный upstream `tdlib/td`
-из исходников на всех платформах и публикуем готовые артефакты, чтобы Go/cgo часть
-не собирала TDLib каждый раз.
+из исходников и публикуем готовые артефакты, чтобы Go/cgo часть не собирала TDLib каждый раз.
+
+## Приложение
+
+Каркас — официальный шаблон `wails3 init -t vue` (Wails 3.1.0, Vue 3 + TS + Vite).
+
+```
+main.go            # entrypoint, окно, регистрация сервисов
+greetservice.go    # демо-сервис из шаблона
+frontend/          # Vue 3 + TS + Vite
+build/             # таскфайлы и ресурсы платформ (нужны в git)
+Taskfile.yml       # task build / task dev
+```
+
+Сборка:
+
+```bash
+wails3 dev          # dev с hot reload
+wails3 build        # production
+```
+
+TDLib линкуется через cgo, поэтому для Windows нужен `CGO_ENABLED=1` и скачанный SDK
+(`bash scripts/fetch-tdlib.sh` → `third_party/tdlib`).
 
 ## TDLib CI
 
