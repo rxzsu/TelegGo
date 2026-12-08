@@ -1,0 +1,20 @@
+# build artifacts
+build/
+dist/
+bin/
+third_party/
+td/
+tdlib/
+
+# go / wails
+*.exe
+*.test
+*.out
+frontend/node_modules/
+frontend/dist/
+
+# editors / os
+.DS_Store
+.idea/
+.vscode/
+*.log
