@@ -12,9 +12,10 @@ Telegram-клиент на Go + Wails 3 (в разработке).
 
 | платформа | раннер | тулчейн | артефакт |
 |---|---|---|---|
-| linux-x64 | ubuntu-22.04 | gcc + OpenSSL + Ninja | `tdlib-v<ver>-linux-x64.tar.gz` |
-| macos-arm64 | macos-14 | clang + brew OpenSSL | `tdlib-v<ver>-macos-arm64.tar.gz` |
-| windows-x64 | windows-2022 | MSVC + vcpkg (`x64-windows-static`) | `tdlib-v<ver>-windows-x64.zip` |
+| windows-x64 | windows-2022 | MSVC 2022 + vcpkg (`x64-windows-static`) | `tdlib-v<ver>-windows-x64.zip` |
+
+Собирается только Windows x64: MSVC, статический CRT, статические OpenSSL/zlib — `tdjson.dll`
+самодостаточен, vcredist на целевой машине не нужен.
 
 Триггеры:
 - `schedule` — каждый понедельник, 04:00 UTC: собирает `master`, если появился новый коммит;
@@ -30,11 +31,11 @@ Telegram-клиент на Go + Wails 3 (в разработке).
 ### Раскладка архива
 
 ```
-tdlib-v<ver>-<platform>/
+tdlib-v<ver>-windows-x64/
   include/td/telegram/td_json_client.h
   include/td/telegram/tdjson_export.h
-  lib/            # libtdjson.so / libtdjson.dylib / tdjson.lib
-  bin/            # tdjson.dll (windows)
+  lib/tdjson.lib
+  bin/tdjson.dll
   BUILD_INFO.txt
 ```
 
@@ -55,4 +56,4 @@ cmake --build build --target tdjson --parallel 3
 cmake --install build
 ```
 
-Нужны: CMake 3.10+, компилятор C++14, OpenSSL, zlib, gperf (для таблицы mime-типов), Ninja.
+Нужны: CMake 3.10+, MSVC 2022, OpenSSL, zlib, gperf (для таблицы mime-типов).
