@@ -1,15 +1,20 @@
-# build artifacts
-build/
+# build output (wails puts binaries in build/bin)
+build/bin/
 dist/
-bin/
 third_party/
 td/
 tdlib/
 
-# go / wails
-*.exe
+# go
 *.test
 *.out
+*.exe
+
+# wails
+.task/
+.wails/
+
+# frontend
 frontend/node_modules/
 frontend/dist/
 
