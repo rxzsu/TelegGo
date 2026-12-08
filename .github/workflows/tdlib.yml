@@ -17,7 +17,6 @@ on:
     branches: [main]
     paths:
       - ".github/workflows/tdlib.yml"
-      - "scripts/pack-tdlib.sh"
 
 permissions:
   contents: write
@@ -28,6 +27,7 @@ concurrency:
 
 env:
   TD_REPO: https://github.com/tdlib/td.git
+  # pinned versions and why: .github/versions.md
 
 jobs:
   resolve:
@@ -90,15 +90,16 @@ jobs:
     name: windows-x64
     needs: resolve
     if: needs.resolve.outputs.build == 'true'
-    runs-on: windows-2022
+    runs-on: windows-2025
     timeout-minutes: 300
     env:
       TD_VERSION: ${{ needs.resolve.outputs.version }}
       TD_COMMIT: ${{ needs.resolve.outputs.commit }}
       TD_REF: ${{ needs.resolve.outputs.ref }}
       TD_JOBS: "3"
+      VCPKG_TRIPLET: x64-windows-static
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Checkout TDLib ${{ needs.resolve.outputs.version }} (${{ needs.resolve.outputs.ref }})
         shell: bash
@@ -115,23 +116,56 @@ jobs:
           echo "checked out $(git rev-parse HEAD) - $(git log -1 --format=%s)"
 
       - name: Cache vcpkg
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: C:\vcpkg\installed
-          key: vcpkg-x64-windows-static-openssl-zlib-gperf-v1
+          key: vcpkg-win2025-x64-windows-static-v1
+
+      - name: Toolchain info
+        shell: pwsh
+        run: |
+          $vcpkg = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
+          "VCPKG_ROOT=$vcpkg" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = if (Test-Path $vswhere) { (& $vswhere -latest -property catalog_productDisplayVersion) } else { "unknown" }
+          $cmake = (cmake --version | Select-Object -First 1)
+          $ninja = if (Get-Command ninja -ErrorAction SilentlyContinue) { (ninja --version) } else { "n/a" }
+          $vcpkgVer = (& "$vcpkg\vcpkg.exe" version 2>&1 | Select-Object -First 1)
+          $os = (Get-CimInstance Win32_OperatingSystem).Caption
+
+          @(
+            "VS=$vs"
+            "CMAKE=$cmake"
+            "NINJA=$ninja"
+            "VCPKG=$vcpkgVer"
+            "RUNNER_OS_NAME=$os"
+          ) | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Get-Content $env:GITHUB_ENV | Select-String "^VS=|^CMAKE=|^NINJA=|^VCPKG=|^RUNNER_OS_NAME="
 
       - name: Install deps (vcpkg)
         shell: pwsh
         run: |
-          $vcpkg = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
-          & "$vcpkg\vcpkg.exe" install openssl:x64-windows-static zlib:x64-windows-static gperf:x64-windows-static --clean-after-build
+          & "$env:VCPKG_ROOT\vcpkg.exe" install `
+            "openssl:$env:VCPKG_TRIPLET" `
+            "zlib:$env:VCPKG_TRIPLET" `
+            "gperf:$env:VCPKG_TRIPLET" `
+            --clean-after-build
           if ($LASTEXITCODE -ne 0) { throw "vcpkg install failed" }
+          $list = & "$env:VCPKG_ROOT\vcpkg.exe" list
+          foreach ($p in @("openssl", "zlib", "gperf")) {
+            $line = $list | Where-Object { $_ -match "^$($p):" } | Select-Object -First 1
+            if ($line) {
+              $ver = ($line -split '\s+')[1]
+              "$p=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              Write-Host "$p $ver"
+            }
+          }
 
       - name: Configure
         shell: pwsh
         run: |
-          $vcpkg = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
-          $gperf = Get-ChildItem -Path "$vcpkg\installed" -Recurse -Filter gperf.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          $gperf = Get-ChildItem -Path "$env:VCPKG_ROOT\installed" -Recurse -Filter gperf.exe -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($gperf) {
             "GPERF_EXECUTABLE=$($gperf.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
             Write-Host "gperf: $($gperf.FullName)"
@@ -139,12 +173,13 @@ jobs:
             Write-Host "::warning::gperf not found, building without mime-type table"
           }
           cmake -S td -B build -A x64 `
-            -DCMAKE_TOOLCHAIN_FILE="$vcpkg/scripts/buildsystems/vcpkg.cmake" `
-            -DVCPKG_TARGET_TRIPLET=x64-windows-static `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET="$env:VCPKG_TRIPLET" `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_INSTALL_PREFIX="$PWD/tdlib" `
             -DTD_ENABLE_LTO=OFF
           if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
+          Select-String -Path build/CMakeCache.txt -Pattern "^CMAKE_CXX_COMPILER:" | Select-Object -First 1
 
       - name: Build tdjson
         shell: pwsh
@@ -157,7 +192,7 @@ jobs:
         run: |
           cmake --install build --config Release
           if ($LASTEXITCODE -ne 0) { throw "cmake install failed" }
-          Get-ChildItem -Recurse tdlib | Select-Object FullName
+          Get-ChildItem -Recurse tdlib -Include *.dll,*.lib,*.h | Select-Object FullName
 
       - name: Package
         shell: pwsh
@@ -166,6 +201,23 @@ jobs:
           $stage = Join-Path $PWD "stage/$name"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item -Recurse -Path "tdlib/*" -Destination $stage
+
+          # mingw import library for cgo, best effort
+          $gendef = "C:\msys64\usr\bin\gendef.exe"
+          $dlltool = "C:\msys64\usr\bin\dlltool.exe"
+          if ((Test-Path $gendef) -and (Test-Path $dlltool)) {
+            Push-Location (Join-Path $stage "bin")
+            & $gendef tdjson.dll | Out-Null
+            if (Test-Path tdjson.def) {
+              & $dlltool -d tdjson.def -l (Join-Path $stage "lib/libtdjson.dll.a") -D tdjson.dll
+              Write-Host "generated libtdjson.dll.a"
+            }
+            Remove-Item tdjson.def -ErrorAction SilentlyContinue
+            Pop-Location
+          } else {
+            Write-Host "::notice::gendef/dlltool missing, skipped mingw import library"
+          }
+
           @(
             "tdlib_version: $env:TD_VERSION"
             "platform: windows-x64"
@@ -173,14 +225,27 @@ jobs:
             "commit: $env:TD_COMMIT"
             "ref: $env:TD_REF"
             "built_at: $((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))"
+            "runner: $env:RUNNER_OS_NAME"
+            "visual_studio: $env:VS"
+            "cmake: $env:CMAKE"
+            "ninja: $env:NINJA"
+            "vcpkg: $env:VCPKG"
+            "triplet: $env:VCPKG_TRIPLET"
+            "openssl: $env:openssl"
+            "zlib: $env:zlib"
+            "gperf: $env:gperf"
+            "crt: static (MultiThreaded)"
           ) | Set-Content -Path (Join-Path $stage "BUILD_INFO.txt")
+
           if (-not (Test-Path (Join-Path $stage "include/td/telegram/td_json_client.h"))) { throw "missing td_json_client.h" }
           if (-not (Test-Path (Join-Path $stage "include/td/telegram/tdjson_export.h"))) { throw "missing tdjson_export.h" }
           if (-not (Get-ChildItem -Path (Join-Path $stage "bin") -Filter "tdjson.dll" -ErrorAction SilentlyContinue)) { throw "missing tdjson.dll" }
-          Compress-Archive -Path $stage -DestinationPath "$name.zip" -CompressionLevel Optimal
-          Get-Item "$name.zip" | Select-Object Name, Length
+          if (-not (Get-ChildItem -Path (Join-Path $stage "lib") -Filter "tdjson.lib" -ErrorAction SilentlyContinue)) { throw "missing tdjson.lib" }
 
-      - uses: actions/upload-artifact@v4
+          Compress-Archive -Path $stage -DestinationPath "$name.zip" -CompressionLevel Optimal
+          Get-Item "$name.zip" | Select-Object Name, @{n = "MB"; e = { [math]::Round($_.Length / 1MB, 1) } }
+
+      - uses: actions/upload-artifact@v7
         with:
           name: tdlib-windows-x64
           path: tdlib-v${{ needs.resolve.outputs.version }}-windows-x64.zip
@@ -193,7 +258,7 @@ jobs:
     if: needs.resolve.outputs.build == 'true'
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -213,17 +278,18 @@ jobs:
           {
             echo "Prebuilt **TDLib v${VER}** for Windows x64 (\`tdlib/td@${COMMIT}\`, ref \`${REF}\`)."
             echo
-            echo "- MSVC 2022, \`x64-windows-static\` (static CRT + static OpenSSL/zlib)"
-            echo "- \`CMAKE_BUILD_TYPE=Release\`, LTO off"
+            echo "- MSVC 2022, triplet \`x64-windows-static\`: static CRT, static OpenSSL/zlib"
+            echo "- \`CMAKE_BUILD_TYPE=Release\`, LTO off, mime-type table generated with gperf"
             echo "- asset: \`${asset}\`"
             echo
             echo '```'
             echo "tdlib-v${VER}-windows-x64/"
             echo "  include/td/telegram/td_json_client.h"
             echo "  include/td/telegram/tdjson_export.h"
-            echo "  lib/tdjson.lib"
+            echo "  lib/tdjson.lib        # MSVC import lib"
+            echo "  lib/libtdjson.dll.a   # mingw import lib (for cgo)"
             echo "  bin/tdjson.dll"
-            echo "  BUILD_INFO.txt"
+            echo "  BUILD_INFO.txt        # exact toolchain versions"
             echo '```'
             echo
             echo "### Local use"
