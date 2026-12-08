@@ -187,15 +187,16 @@ jobs:
         if: matrix.toolchain == 'mingw'
         uses: msys2/setup-msys2@v2.34.0
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: false
           cache: true
           install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-openssl
-            mingw-w64-x86_64-zlib
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-zlib
+            ccache
             gperf
 
       - name: Cache ccache
@@ -211,12 +212,14 @@ jobs:
         shell: msys2 {0}
         run: |
           set -eu
-          export PATH="/mingw64/bin:$PATH"
+          export PATH="/ucrt64/bin:$PATH"
           export CCACHE_DIR="$PWD/.ccache"
+          command -v ccache gcc cmake ninja gperf
           {
             echo "gcc=$(gcc -dumpversion)"
             echo "cmake=$(cmake --version | head -1)"
             echo "ninja=$(ninja --version)"
+            echo "ccache=$(ccache --version | head -1)"
           } > toolchain.txt
           cat toolchain.txt
 
@@ -230,7 +233,7 @@ jobs:
           cmake --install build
 
           # runtime dlls, so the artifact works on machines without MSYS2
-          cp -v /mingw64/bin/libstdc++-6.dll /mingw64/bin/libgcc_s_seh-1.dll /mingw64/bin/libwinpthread-1.dll tdlib/bin/ || true
+          cp -v /ucrt64/bin/libstdc++-6.dll /ucrt64/bin/libgcc_s_seh-1.dll /ucrt64/bin/libwinpthread-1.dll tdlib/bin/ || true
 
       # ---------------- package ----------------
       - name: Package
