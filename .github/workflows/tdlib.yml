@@ -210,14 +210,12 @@ jobs:
         if: matrix.toolchain == 'mingw'
         shell: msys2 {0}
         run: |
-          set -euo pipefail
+          set -eu
           export PATH="/mingw64/bin:$PATH"
           export CCACHE_DIR="$PWD/.ccache"
-          gcc --version | head -n1
-          cmake --version | head -n1
           {
             echo "gcc=$(gcc -dumpversion)"
-            echo "cmake=$(cmake --version | head -n1)"
+            echo "cmake=$(cmake --version | head -1)"
             echo "ninja=$(ninja --version)"
           } > toolchain.txt
           cat toolchain.txt
