@@ -153,12 +153,15 @@ jobs:
           } > toolchain.txt
           cat toolchain.txt
 
-          # static openssl/zlib: no libcrypto/libssl/libz dll dependencies
+          # static openssl/zlib: no libcrypto/libssl/libz dll dependencies.
+          # static openssl on mingw needs bcrypt (BCryptGenRandom) appended to the link line
           cmake -S td -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX="$PWD/tdlib" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_C_STANDARD_LIBRARIES="-lbcrypt" \
+            -DCMAKE_CXX_STANDARD_LIBRARIES="-lbcrypt" \
             -DOPENSSL_USE_STATIC_LIBS=TRUE \
             -DZLIB_USE_STATIC_LIBS=TRUE \
             -DTD_INSTALL_STATIC_LIBRARIES=OFF \
