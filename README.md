@@ -10,33 +10,43 @@ Telegram-клиент на Go + Wails 3 (в разработке).
 Каркас — официальный шаблон `wails3 init -t vue` (Wails 3.1.0, Vue 3 + TS + Vite).
 
 ```
-main.go            # entrypoint, окно, регистрация сервисов
-greetservice.go    # демо-сервис из шаблона
-frontend/          # Vue 3 + TS + Vite
-build/             # таскфайлы и ресурсы платформ (нужны в git)
-Taskfile.yml       # task build / task dev
+main.go              # entrypoint, окно, регистрация сервисов
+greetservice.go      # демо-сервис из шаблона
+internal/tdlib/      # cgo-обёртка над TDLib JSON API
+cmd/tdsmoke/         # проверка, что SDK линкуется и отвечает
+frontend/            # Vue 3 + TS + Vite
+build/               # таскфайлы и ресурсы платформ (нужны в git)
+Taskfile.yml         # task build / task dev
 ```
 
 Сборка:
 
 ```bash
-wails3 dev          # dev с hot reload
-wails3 build        # production
+bash scripts/fetch-tdlib.sh   # SDK в third_party/tdlib
+wails3 dev                    # dev с hot reload
+wails3 build                  # production
 ```
 
-TDLib линкуется через cgo, поэтому для Windows нужен `CGO_ENABLED=1` и скачанный SDK
-(`bash scripts/fetch-tdlib.sh` → `third_party/tdlib`).
+TDLib линкуется через cgo: нужен `CGO_ENABLED=1` и MinGW-w64 gcc (UCRT64).
+`libtdjson.dll` и mingw-рантайм должны лежать рядом с `.exe`.
+
+Проверка связки:
+
+```bash
+CGO_ENABLED=1 go run ./cmd/tdsmoke
+```
 
 ## TDLib CI
 
-`.github/workflows/tdlib.yml`:
+`.github/workflows/tdlib.yml` — одна сборка, Windows x64:
 
-| платформа | раннер | тулчейн | артефакт |
-|---|---|---|---|
-| windows-x64 | windows-2022 | MSVC 2022 + vcpkg (`x64-windows-static`) | `tdlib-v<ver>-windows-x64.zip` |
+| раннер | тулчейн | артефакт |
+|---|---|---|
+| `windows-2025` | MinGW-w64 (MSYS2 UCRT64) + CMake + Ninja + ccache | `tdlib-v<ver>-windows-x64.zip` |
 
-Собирается только Windows x64: MSVC, статический CRT, статические OpenSSL/zlib — `tdjson.dll`
-самодостаточен, vcredist на целевой машине не нужен.
+OpenSSL и zlib линкуются статически, поэтому `libtdjson.dll` не тянет
+`libcrypto/libssl/libz`. В комплекте — `libstdc++-6.dll`, `libgcc_s_seh-1.dll`,
+`libwinpthread-1.dll`.
 
 Триггеры:
 - `schedule` — каждый понедельник, 04:00 UTC: собирает `master`, если появился новый коммит;
@@ -44,10 +54,11 @@ TDLib линкуется через cgo, поэтому для Windows нуже�
 - `push` в `main` при изменении самого воркфлоу.
 
 Версия берётся из `project(TDLib VERSION ...)` в `CMakeLists.txt` на выбранном коммите,
-поэтому артефакт всегда подписан реальной версией, а не тегом.
+поэтому артефакт подписан реальной версией, а не тегом.
 
 Релизы: `tdlib-v<ver>` для тегов, `tdlib-v<ver>-<sha7>` для сборок из `master`.
-Артефакты также лежат в run'ах (90 дней).
+Артефакты также лежат в run'ах (90 дней). Версии тулчейна — в `.github/versions.md`
+и в `BUILD_INFO.txt` внутри архива.
 
 ### Раскладка архива
 
@@ -55,8 +66,9 @@ TDLib линкуется через cgo, поэтому для Windows нуже�
 tdlib-v<ver>-windows-x64/
   include/td/telegram/td_json_client.h
   include/td/telegram/tdjson_export.h
-  lib/tdjson.lib
-  bin/tdjson.dll
+  lib/libtdjson.dll.a
+  bin/libtdjson.dll
+  bin/libstdc++-6.dll, libgcc_s_seh-1.dll, libwinpthread-1.dll
   BUILD_INFO.txt
 ```
 
@@ -72,9 +84,12 @@ bash scripts/fetch-tdlib.sh 1.8.72   # конкретная версия
 ## Сборка TDLib вручную
 
 ```bash
-cmake -S td -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$PWD/tdlib -DTD_ENABLE_LTO=OFF
+cmake -S td -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX=$PWD/tdlib \
+  -DOPENSSL_USE_STATIC_LIBS=TRUE -DZLIB_USE_STATIC_LIBS=TRUE \
+  -DTD_INSTALL_STATIC_LIBRARIES=OFF -DTD_ENABLE_LTO=OFF
 cmake --build build --target tdjson --parallel 3
 cmake --install build
 ```
 
-Нужны: CMake 3.10+, MSVC 2022, OpenSSL, zlib, gperf (для таблицы mime-типов).
+Нужны: MinGW-w64 gcc, CMake, Ninja, OpenSSL, zlib, gperf (таблица mime-типов).
