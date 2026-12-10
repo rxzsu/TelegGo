@@ -165,12 +165,15 @@ jobs:
               "$($matches[1])=$($matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
             }
           }
-          cl 2>&1 | Select-Object -First 1
+          Write-Host "imported $($lines.Count) env entries"
 
       - name: Configure + build (msvc)
         if: matrix.toolchain == 'msvc'
         shell: pwsh
         run: |
+          if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) { throw "cl.exe not in PATH - vcvars import failed" }
+          (Get-Command cl.exe).Source
+
           $gperf = Get-ChildItem "$env:VCPKG_ROOT\installed" -Recurse -Filter gperf.exe -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($gperf) {
             "GPERF_EXECUTABLE=$($gperf.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
@@ -300,10 +303,22 @@ jobs:
             Get-Content "toolchain.txt" | Add-Content -Path (Join-Path $stage "BUILD_INFO.txt")
           }
 
+          # mingw installs the dll as lib/libtdjson.dll, msvc as bin/tdjson.dll
+          $dll = Get-ChildItem -Path $stage -Recurse -Filter "*tdjson*.dll" | Select-Object -First 1
+          if (-not $dll) { throw "missing tdjson dll" }
+          $binDir = Join-Path $stage "bin"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          $target = Join-Path $binDir $dll.Name
+          if ($dll.FullName -ne $target) {
+            Copy-Item -Path $dll.FullName -Destination $target -Force
+            Remove-Item -Path $dll.FullName -Force
+            Write-Host "moved $($dll.Name) -> bin/"
+          }
+
           if (-not (Test-Path (Join-Path $stage "include/td/telegram/td_json_client.h"))) { throw "missing td_json_client.h" }
           if (-not (Test-Path (Join-Path $stage "include/td/telegram/tdjson_export.h"))) { throw "missing tdjson_export.h" }
-          if (-not (Get-ChildItem -Path (Join-Path $stage "bin") -Filter "tdjson.dll" -ErrorAction SilentlyContinue)) { throw "missing tdjson.dll" }
-          if (-not ((Test-Path (Join-Path $stage "lib/tdjson.lib")) -or (Test-Path (Join-Path $stage "lib/libtdjson.dll.a")))) { throw "missing import library" }
+          if (-not (Get-ChildItem -Path $binDir -Filter "*tdjson*.dll" -ErrorAction SilentlyContinue)) { throw "missing tdjson dll in bin" }
+          if (-not ((Test-Path (Join-Path $stage "lib/tdjson.lib")) -or (Test-Path (Join-Path $stage "lib/libtdjson.dll.a")) -or (Test-Path (Join-Path $stage "lib/tdjson.dll.a")))) { throw "missing import library" }
 
           Compress-Archive -Path $stage -DestinationPath "$name.zip" -CompressionLevel Optimal
           Get-Item "$name.zip" | Select-Object Name, @{n = "MB"; e = { [math]::Round($_.Length / 1MB, 1) } }
