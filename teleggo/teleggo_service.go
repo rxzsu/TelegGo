@@ -1,9 +1,12 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 
@@ -216,5 +219,81 @@ func (s *TeleggoService) AddProxy(server string, port int, proxyType string, use
 			"type":   typeObj,
 		},
 		"enable": true,
+	})
+}
+
+// ReadLocalFileDataURL reads a downloaded TDLib file and returns a base64 data URL.
+func (s *TeleggoService) ReadLocalFileDataURL(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	mime := http.DetectContentType(data)
+	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data), nil
+}
+
+// SaveTempFileBase64 writes base64 file bytes into tdlib_files and returns a relative path for TDLib.
+func (s *TeleggoService) SaveTempFileBase64(name string, base64Data string) (string, error) {
+	raw, err := base64.StdEncoding.DecodeString(base64Data)
+	if err != nil {
+		return "", err
+	}
+	_ = os.MkdirAll("tdlib_files", 0755)
+	relPath := filepath.ToSlash(filepath.Join("tdlib_files", "upload_"+filepath.Base(name)))
+	if err := os.WriteFile(relPath, raw, 0600); err != nil {
+		return "", err
+	}
+	return relPath, nil
+}
+
+// ReadClipboardImageBase64 reads an image or image file path from the Windows clipboard.
+func (s *TeleggoService) ReadClipboardImageBase64() (string, error) {
+	_ = os.MkdirAll("tdlib_files", 0755)
+	relPath := "tdlib_files/clip.png"
+	absPath, _ := filepath.Abs(relPath)
+	ps := fmt.Sprintf(
+		`Add-Type -AssemblyName System.Windows.Forms,System.Drawing; `+
+			`$img = [System.Windows.Forms.Clipboard]::GetImage(); `+
+			`if ($img -ne $null) { $img.Save('%s', [System.Drawing.Imaging.ImageFormat]::Png); Write-Output '%s'; exit 0 } `+
+			`$files = [System.Windows.Forms.Clipboard]::GetFileDropList(); `+
+			`if ($files -ne $null -and $files.Count -gt 0) { Write-Output $files[0]; exit 0 }`,
+		absPath, relPath,
+	)
+	out, err := exec.Command("powershell", "-NoProfile", "-STA", "-Command", ps).Output()
+	if err != nil {
+		return "", err
+	}
+	res := string(out)
+	for len(res) > 0 && (res[len(res)-1] == '\n' || res[len(res)-1] == '\r') {
+		res = res[:len(res)-1]
+	}
+	if res == "" {
+		return "", fmt.Errorf("no image in clipboard")
+	}
+	return res, nil
+}
+
+// SendPhoto sends a local image file to a chat directly from Go.
+func (s *TeleggoService) SendPhoto(chatID int64, filePath string, caption string) error {
+	if s.client == nil {
+		return fmt.Errorf("tdlib client not started")
+	}
+	content := map[string]any{
+		"@type": "inputMessagePhoto",
+		"photo": map[string]any{
+			"@type": "inputFileLocal",
+			"path":  filePath,
+		},
+	}
+	if caption != "" {
+		content["caption"] = map[string]any{
+			"@type": "formattedText",
+			"text":  caption,
+		}
+	}
+	return s.client.Send(map[string]any{
+		"@type":                 "sendMessage",
+		"chat_id":               chatID,
+		"input_message_content": content,
 	})
 }

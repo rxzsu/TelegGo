@@ -11,5 +11,6 @@ third_party/
 *.dll
 *.syso
 teleggo/bin/
+teleggo/release/
 teleggo/frontend/dist/
 teleggo/frontend/node_modules/

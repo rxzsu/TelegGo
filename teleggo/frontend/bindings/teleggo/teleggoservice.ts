@@ -47,6 +47,34 @@ export function MinimizeWindow(): $CancellablePromise<void> {
 }
 
 /**
+ * ReadClipboardImageBase64 reads an image or image file path from the Windows clipboard.
+ */
+export function ReadClipboardImageBase64(): $CancellablePromise<string> {
+    return $Call.ByID(1788057914);
+}
+
+/**
+ * ReadLocalFileDataURL reads a downloaded TDLib file and returns a base64 data URL.
+ */
+export function ReadLocalFileDataURL(path: string): $CancellablePromise<string> {
+    return $Call.ByID(4127981292, path);
+}
+
+/**
+ * SaveTempFileBase64 writes base64 file bytes into tdlib_files and returns a relative path for TDLib.
+ */
+export function SaveTempFileBase64(name: string, base64Data: string): $CancellablePromise<string> {
+    return $Call.ByID(1591014420, name, base64Data);
+}
+
+/**
+ * SendPhoto sends a local image file to a chat directly from Go.
+ */
+export function SendPhoto(chatID: number, filePath: string, caption: string): $CancellablePromise<void> {
+    return $Call.ByID(4195084352, chatID, filePath, caption);
+}
+
+/**
  * SendRaw forwards any JSON request from the frontend to TDLib.
  */
 export function SendRaw(rawJSON: string): $CancellablePromise<void> {
