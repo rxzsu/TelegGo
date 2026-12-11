@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { nextTick, onMounted, ref, watch } from 'vue'
 import { Motion, AnimatePresence } from 'motion-v'
 import QRCode from 'qrcode'
 import { useTelegramStore } from './stores/telegram'
@@ -47,25 +47,7 @@ const proxyPass = ref('')
 const proxySecret = ref('')
 const proxyStatus = ref('')
 
-const handleKeyDown = async (e: KeyboardEvent) => {
-  if (!tg.activeChatId) return
-  if ((e.ctrlKey || e.metaKey) && e.code === 'KeyV') {
-    try {
-      const clipPath = await TeleggoService.ReadClipboardImageBase64()
-      if (clipPath) {
-        e.preventDefault()
-        await tg.sendPhoto(clipPath, messageInput.value)
-        messageInput.value = ''
-        scrollToBottom()
-      }
-    } catch {
-      // no image in clipboard, allow normal text paste
-    }
-  }
-}
-
 onMounted(async () => {
-  window.addEventListener('keydown', handleKeyDown)
   await tg.init()
   const saved = localStorage.getItem('teleggo_proxy')
   if (saved) {
@@ -93,10 +75,6 @@ onMounted(async () => {
       // ignore invalid saved proxy
     }
   }
-})
-
-onUnmounted(() => {
-  window.removeEventListener('keydown', handleKeyDown)
 })
 
 const onPhoneInput = (e: Event) => {
@@ -188,67 +166,107 @@ watch(
   }
 )
 
+const imageExtensions = /\.(png|jpe?g|gif|webp|bmp|heic|avif)$/i
+
+const isImageFile = (file: File) =>
+  file.type.startsWith('image/') || imageExtensions.test(file.name)
+
+const isImagePath = (path: string) => imageExtensions.test(path)
+
 const sendBase64File = async (file: File) => {
-  const reader = new FileReader()
-  reader.onload = async () => {
-    const res = reader.result as string
-    const base64 = res.split(',')[1]
+  try {
+    const base64 = await new Promise<string | null>((resolve) => {
+      const reader = new FileReader()
+      reader.onload = () => {
+        const res = reader.result as string
+        resolve(res.split(',')[1] ?? null)
+      }
+      reader.onerror = () => resolve(null)
+      reader.readAsDataURL(file)
+    })
     if (!base64) return
-    const path = await TeleggoService.SaveTempFileBase64(file.name || 'image.png', base64)
-    if (file.type.startsWith('image/')) {
+    const path = await TeleggoService.SaveTempFileBase64(file.name || 'file.bin', base64)
+    if (isImageFile(file)) {
       await tg.sendPhoto(path, messageInput.value)
     } else {
       await tg.sendDocument(path, messageInput.value)
     }
-    messageInput.value = ''
-    scrollToBottom()
+  } catch (e) {
+    tg.notifyError(e instanceof Error ? e.message : String(e))
   }
-  reader.readAsDataURL(file)
+}
+
+const sendClipboardPaths = async (paths: string[]) => {
+  for (const path of paths) {
+    if (isImagePath(path)) {
+      await tg.sendPhoto(path, messageInput.value)
+    } else {
+      await tg.sendDocument(path, messageInput.value)
+    }
+  }
+  messageInput.value = ''
+  scrollToBottom()
 }
 
 const handlePaste = async (e: ClipboardEvent) => {
   if (!tg.activeChatId) return
-  const files = e.clipboardData?.files
-  if (files && files.length > 0) {
-    const f = files[0]
-    if (f.type.startsWith('image/')) {
+
+  // Files copied in Explorer are exposed by WebView2 directly in some cases.
+  const files = Array.from(e.clipboardData?.files ?? [])
+  if (files.length > 0) {
+    e.preventDefault()
+    for (const file of files) {
+      await sendBase64File(file)
+    }
+    messageInput.value = ''
+    scrollToBottom()
+    return
+  }
+
+  const items = e.clipboardData?.items
+  if (items) {
+    const imageFiles: File[] = []
+    for (const item of Array.from(items)) {
+      if (item.type.startsWith('image/')) {
+        const file = item.getAsFile()
+        if (file) imageFiles.push(file)
+      }
+    }
+    if (imageFiles.length > 0) {
       e.preventDefault()
-      await sendBase64File(f)
+      for (const file of imageFiles) {
+        await sendBase64File(file)
+      }
+      messageInput.value = ''
+      scrollToBottom()
       return
     }
   }
-  const items = e.clipboardData?.items
-  if (items) {
-    for (const item of Array.from(items)) {
-      if (item.type.startsWith('image/')) {
-        e.preventDefault()
-        const file = item.getAsFile()
-        if (file) await sendBase64File(file)
-        return
-      }
-    }
-  }
-  // Fallback for Windows WebView2 clipboard images (screenshots, etc.)
+
+  // Fallback for Windows WebView2: clipboard files (including screenshots) are
+  // not exposed to the DOM, so ask the backend for their absolute paths.
   try {
-    const clipPath = await TeleggoService.ReadClipboardImageBase64()
-    if (clipPath) {
+    const paths = await TeleggoService.ReadClipboardFiles()
+    if (paths && paths.length > 0) {
       e.preventDefault()
-      await tg.sendPhoto(clipPath, messageInput.value)
-      messageInput.value = ''
-      scrollToBottom()
+      await sendClipboardPaths(paths)
     }
   } catch {
-    // no image in clipboard, normal text paste
+    // no files in clipboard, allow normal text paste
   }
 }
 
 const handleFileSelect = async (e: Event) => {
   const input = e.target as HTMLInputElement
-  const file = input.files?.[0]
-  if (file) {
+  const files = Array.from(input.files ?? [])
+  for (const file of files) {
     await sendBase64File(file)
-    input.value = ''
   }
+  if (files.length > 0) {
+    messageInput.value = ''
+    scrollToBottom()
+  }
+  input.value = ''
 }
 
 const getInitials = (title: string) => {
@@ -316,6 +334,14 @@ const shouldShowDate = (idx: number) => {
         </button>
       </div>
     </header>
+
+    <!-- Transient non-auth errors (send failures, TDLib runtime errors) -->
+    <div
+      v-if="tg.lastError"
+      class="pointer-events-none fixed left-1/2 top-14 z-40 -translate-x-1/2 rounded-full border border-rose-500/30 bg-rose-500/20 px-4 py-1.5 text-xs text-rose-100 backdrop-blur-md"
+    >
+      {{ tg.lastError }}
+    </div>
 
     <!-- Main Content -->
     <main class="relative z-10 flex flex-1 overflow-hidden">
@@ -565,7 +591,17 @@ const shouldShowDate = (idx: number) => {
               </button>
             </form>
 
-            <div v-else class="mt-5 text-sm text-white/60">Подключение к TDLib...</div>
+            <div v-else class="mt-5 flex flex-col items-center gap-3 text-sm text-white/60">
+              <span>Подключение к TDLib...</span>
+              <button
+                v-if="tg.authState === 'uninitialized'"
+                type="button"
+                @click="tg.init()"
+                class="rounded-xl bg-white/[0.07] px-4 py-2 text-xs font-medium text-white/80 transition hover:bg-white/12 hover:text-white"
+              >
+                Повторить подключение
+              </button>
+            </div>
           </div>
         </Motion>
 
@@ -609,7 +645,7 @@ const shouldShowDate = (idx: number) => {
             </div>
 
             <!-- Minimal iOS Settings Panel -->
-            <div v-if="showSettings" class="mb-2.5 space-y-2.5 rounded-2xl border border-white/8 bg-white/[0.04] p-3">
+            <div v-if="showSettings" class="ios-glass mb-2.5 space-y-2.5 rounded-2xl border border-white/10 p-3 shadow-xl">
               <div v-if="tg.me" class="flex items-center gap-2.5 border-b border-white/8 pb-2.5">
                 <div class="flex h-9 w-9 items-center justify-center rounded-full bg-[#0a84ff]/20 text-xs font-semibold text-[#0a84ff]">
                   {{ getInitials(tg.me.name) }}
@@ -793,8 +829,8 @@ const shouldShowDate = (idx: number) => {
             </div>
             <template v-else>
               <!-- Floating Frosted Chat Header Island -->
-              <div class="pointer-events-none absolute left-4 right-4 top-3 z-10 flex items-center justify-center">
-                <div class="pointer-events-auto flex items-center gap-3 rounded-2xl border border-white/12 bg-[#1c1c20]/40 px-4 py-2 shadow-xl backdrop-blur-md">
+              <div class="chat-header-vibrancy pointer-events-none absolute inset-x-0 top-0 z-10 flex items-center justify-center px-4 pb-4 pt-3">
+                <div class="pointer-events-auto flex items-center gap-3 rounded-2xl border border-white/15 bg-[#1c1c20]/50 px-4 py-2 shadow-2xl backdrop-blur-[8px]">
                   <img
                     v-if="tg.activeChat?.avatarUrl"
                     :src="tg.activeChat.avatarUrl"
@@ -873,7 +909,7 @@ const shouldShowDate = (idx: number) => {
                         {{ formatTime(msg.date) }}
                         <span v-if="msg.isOutgoing" class="inline-flex items-center">
                           <svg
-                            v-if="msg.id <= (tg.activeChat?.lastReadOutboxMessageId || 0)"
+                            v-if="tg.isMessageRead(msg.id)"
                             class="h-3.5 w-3.5 text-white"
                             viewBox="0 0 24 24"
                             fill="none"
@@ -907,7 +943,7 @@ const shouldShowDate = (idx: number) => {
                         {{ formatTime(msg.date) }}
                         <span v-if="msg.isOutgoing" class="inline-flex items-center">
                           <svg
-                            v-if="msg.id <= (tg.activeChat?.lastReadOutboxMessageId || 0)"
+                            v-if="tg.isMessageRead(msg.id)"
                             class="h-3.5 w-3.5 text-white"
                             viewBox="0 0 24 24"
                             fill="none"
@@ -1006,7 +1042,7 @@ const shouldShowDate = (idx: number) => {
               </div>
 
               <!-- Floating Blurred Pill Input Bar -->
-              <form v-else @submit.prevent="handleSend" class="pointer-events-none absolute bottom-0 left-0 right-0 z-10 px-4 pb-3.5 pt-2">
+              <form v-else @submit.prevent="handleSend" class="chat-input-vibrancy pointer-events-none absolute bottom-0 left-0 right-0 z-10 px-4 pb-3.5 pt-2">
                 <div
                   v-if="tg.replyingTo"
                   class="pointer-events-auto mb-2 flex items-center justify-between rounded-2xl border-l-2 border-[#0a84ff] bg-[#1c1c20]/45 px-3.5 py-2 text-xs backdrop-blur-md"
@@ -1018,7 +1054,7 @@ const shouldShowDate = (idx: number) => {
                   <button type="button" @click="tg.replyingTo = null" class="ml-2 text-white/50 hover:text-white">✕</button>
                 </div>
                 <div class="pointer-events-auto flex items-center gap-2 rounded-full border border-white/15 bg-[#1c1c20]/40 px-3 py-1.5 shadow-xl backdrop-blur-md focus-within:border-[#0a84ff]/60">
-                  <input ref="fileInputRef" type="file" class="hidden" @change="handleFileSelect" />
+                  <input ref="fileInputRef" type="file" multiple class="hidden" @change="handleFileSelect" />
                   <button
                     type="button"
                     @click="fileInputRef?.click()"

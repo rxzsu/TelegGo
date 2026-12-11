@@ -42,6 +42,13 @@ tasks:
     cmds:
       - wails3 dev -config ./build/config.yml -port {{.VITE_PORT}}
 
+  fetch:tdlib:
+    summary: Downloads prebuilt TDLib into third_party/tdlib/current
+    vars:
+      TD_VERSION: '{{.TD_VERSION | default "1.8.72"}}'
+    cmds:
+      - '{{if eq OS "windows"}}powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-tdlib.ps1 -Version {{.TD_VERSION}}{{else}}bash scripts/fetch-tdlib.sh {{.TD_VERSION}}{{end}}'
+
   install:msix:tools:
     summary: Installs tools required for Windows MSIX packaging
     cmds:

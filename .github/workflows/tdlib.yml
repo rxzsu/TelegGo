@@ -270,7 +270,8 @@ jobs:
             echo
             echo "### Local use"
             echo '```bash'
-            echo "bash scripts/fetch-tdlib.sh ${VER}"
+            echo "bash teleggo/scripts/fetch-tdlib.sh ${VER}"
+            echo "# or: cd teleggo && task fetch:tdlib TD_VERSION=${VER}"
             echo '```'
           } > notes.md
 

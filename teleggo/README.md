@@ -1,59 +1,129 @@
-# Welcome to Your New Wails3 Project!
+# TelegGo
 
-Congratulations on generating your Wails3 application! This README will guide you through the next steps to get your project up and running.
+Десктопный клиент Telegram в стиле iOS: **Wails v3** (Go) + **Vue 3** + **TDLib**.
+Интерфейс на русском, тёмная тема, frameless-окно.
 
-## Getting Started
+## Возможности
 
-1. Navigate to your project directory in the terminal.
+- вход по номеру телефона, коду, облачному паролю (2FA) и QR-коду;
+- список чатов: пины, непрочитанные, архив, личные чаты, боты;
+- история сообщений с подгрузкой, разделители дат, тики прочтения;
+- форумы: список тем и отдельная история каждой темы;
+- отправка текста, фото, документов; вставка изображений и файлов из буфера обмена;
+- реакции, ответы на сообщения, удаление;
+- статусы пользователей, «печатает…», mute;
+- SOCKS5 / HTTP / MTProto прокси с сохранением настроек.
 
-2. To run your application in development mode, use the following command:
+## Требования
 
-   ```
-   wails3 dev
-   ```
+- Windows 10/11 x64;
+- Go 1.26+;
+- [Task](https://taskfile.dev/) и [Wails3 CLI](https://v3.wails.io/) (`wails3`);
+- Bun или npm для фронтенда;
+- MinGW-w64 (UCRT64) — нужен cgo для сборки Go-части.
 
-   This will start your application and enable hot-reloading for both frontend and backend changes.
+## Быстрый старт
 
-3. To build your application for production, use:
+```bash
+cd teleggo
 
-   ```
-   wails3 build
-   ```
+# 1. Скачать prebuilt TDLib в third_party/tdlib/current
+task fetch:tdlib            # или: powershell -File scripts/fetch-tdlib.ps1
+                            # или (Git Bash/CI): bash scripts/fetch-tdlib.sh 1.8.72
 
-   This will create a production-ready executable in the `build` directory.
+# 2. Создать конфиг
+cp tdlib.config.example.json tdlib.config.json   # вписать свои api_id/api_hash
 
-## Exploring Wails3 Features
+# 3. Запустить в dev-режиме
+task dev
+```
 
-Now that you have your project set up, it's time to explore the features that Wails3 offers:
+`tdlib.config.json` (не коммитится):
 
-1. **Check out the examples**: The best way to learn is by example. Visit the `examples` directory in the `v3/examples` directory to see various sample applications.
+```json
+{
+  "api_id": 123456,
+  "api_hash": "0123456789abcdef0123456789abcdef",
+  "use_test_dc": false,
+  "database_directory": "tdlib_data",
+  "files_directory": "tdlib_files"
+}
+```
 
-2. **Run an example**: To run any of the examples, navigate to the example's directory and use:
+`api_id`/`api_hash` выдаются на <https://my.telegram.org>.
 
-   ```
-   go run .
-   ```
+### Где ищется конфиг и данные
 
-   Note: Some examples may be under development during the alpha phase.
+Конфиг ищется в таком порядке:
 
-3. **Explore the documentation**: Visit the [Wails3 documentation](https://v3.wails.io/) for in-depth guides and API references.
+1. путь из переменной окружения `TELEGGO_CONFIG`;
+2. рядом с исполняемым файлом;
+3. в текущей рабочей директории;
+4. в родительской директории;
+5. в `%APPDATA%\TelegGo\tdlib.config.json`.
 
-4. **Join the community**: Have questions or want to share your progress? Join the [Wails Discord](https://discord.gg/JDdSxwjhGf) or visit the [Wails discussions on GitHub](https://github.com/wailsapp/wails/discussions).
+Относительные `database_directory` и `files_directory` создаются рядом с
+конфигом, если туда можно писать (удобно в dev-режиме). Если директория
+только для чтения (например, установка в `Program Files`), данные
+автоматически переезжают в `%APPDATA%\TelegGo`.
 
-## Project Structure
+## Сборка
 
-Take a moment to familiarize yourself with your project structure:
+```bash
+task build        # текущая ОС
+task package      # установщик
+```
 
-- `frontend/`: Contains your frontend code (HTML, CSS, JavaScript/TypeScript)
-- `main.go`: The entry point of your Go backend
-- `app.go`: Define your application structure and methods here
-- `wails.json`: Configuration file for your Wails project
+Wails-задачи для Windows лежат в `build/windows/Taskfile.yml`.
+Для сборки нужен `third_party/tdlib/current` (см. `task fetch:tdlib`).
 
-## Next Steps
+## TDLib
 
-1. Modify the frontend in the `frontend/` directory to create your desired UI.
-2. Add backend functionality in `main.go`.
-3. Use `wails3 dev` to see your changes in real-time.
-4. When ready, build your application with `wails3 build`.
+Проект использует предсобранный TDLib для Windows x64 из GitHub Releases
+(собирается workflow `.github/workflows/tdlib.yml` на MSYS2 UCRT64).
 
-Happy coding with Wails3! If you encounter any issues or have questions, don't hesitate to consult the documentation or reach out to the Wails community.
+```bash
+task fetch:tdlib TD_VERSION=1.8.72
+# без сети, из локального архива (PowerShell):
+.\scripts\fetch-tdlib.ps1 -Version 1.8.72 -ZipPath C:\downloads\tdlib-v1.8.72-windows-x64.zip
+# или в Git Bash / CI:
+TELEGGO_TDLIB_ZIP=C:/downloads/tdlib-v1.8.72-windows-x64.zip bash scripts/fetch-tdlib.sh
+```
+
+Скрипт распаковывает `include/`, `lib/libtdjson.dll.a`, `bin/libtdjson.dll`
+в `third_party/tdlib/current`. Именно этот путь указан в cgo-директивах
+`internal/tdlib/client.go`, поэтому версия TDLib меняется без правки кода.
+
+Рядом с готовым `.exe` должны лежать `libtdjson.dll`, `libstdc++-6.dll`,
+`libgcc_s_seh-1.dll` и `libwinpthread-1.dll` (они есть в релизном архиве).
+
+## Генерация TDLib API для фронтенда
+
+`frontend/src/tdlib/api.ts` генерируется из `scripts/td_api.tl`:
+
+```bash
+bun scripts/gen_tdlib.ts
+```
+
+Не редактируйте `api.ts` вручную — изменения потеряются при следующей генерации.
+
+## Структура
+
+```
+main.go                      точка входа Wails, окно и событие tdlib:update
+teleggo_service.go           Go-сервис: конфиг, TDLib, прокси, файлы, буфер обмена
+internal/tdlib/client.go     cgo-обёртка tdjson
+scripts/fetch-tdlib.sh       загрузка prebuilt TDLib (Git Bash/CI)
+scripts/fetch-tdlib.ps1      то же для Windows PowerShell
+scripts/gen_tdlib.ts         генератор frontend/src/tdlib/api.ts
+frontend/src/App.vue         весь UI и авторизация
+frontend/src/stores/         Pinia-стор: чаты, сообщения, темы, реакции
+frontend/src/tdlib/api.ts    автогенерируемые методы TDLib
+build/                       Wails-шаблоны сборки (Windows/macOS/Linux/iOS/Android)
+```
+
+## Ограничения
+
+- основная платформа — Windows: cgo-путь и работа с буфером обмена завязаны на неё;
+- история сообщений и медиа хранятся в памяти сессии (медиа-кэш ограничен LRU);
+- тестов пока нет.

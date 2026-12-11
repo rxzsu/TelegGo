@@ -16,14 +16,6 @@ export function AddProxy(server: string, port: number, proxyType: string, userna
     return $Call.ByID(2951314139, server, port, proxyType, username, password, secret);
 }
 
-export function CheckAuthCode(code: string): $CancellablePromise<void> {
-    return $Call.ByID(2352107897, code);
-}
-
-export function CheckPassword(password: string): $CancellablePromise<void> {
-    return $Call.ByID(2878822027, password);
-}
-
 export function CloseWindow(): $CancellablePromise<void> {
     return $Call.ByID(1043361854);
 }
@@ -35,10 +27,6 @@ export function HasCredentials(): $CancellablePromise<boolean> {
     return $Call.ByID(3037294736);
 }
 
-export function LoadChats(limit: number): $CancellablePromise<void> {
-    return $Call.ByID(1379030209, limit);
-}
-
 /**
  * Window controls (for frameless iOS-style UI without traffic lights)
  */
@@ -47,10 +35,12 @@ export function MinimizeWindow(): $CancellablePromise<void> {
 }
 
 /**
- * ReadClipboardImageBase64 reads an image or image file path from the Windows clipboard.
+ * ReadClipboardFiles returns absolute paths of files (or of an image saved
+ * from the clipboard) currently copied in Explorer / another app. It returns
+ * an error when the clipboard contains neither files nor an image.
  */
-export function ReadClipboardImageBase64(): $CancellablePromise<string> {
-    return $Call.ByID(1788057914);
+export function ReadClipboardFiles(): $CancellablePromise<string[] | null> {
+    return $Call.ByID(1118343815);
 }
 
 /**
@@ -61,17 +51,18 @@ export function ReadLocalFileDataURL(path: string): $CancellablePromise<string> 
 }
 
 /**
- * SaveTempFileBase64 writes base64 file bytes into tdlib_files and returns a relative path for TDLib.
+ * SaveTempFileBase64 writes base64 file bytes into the TDLib files directory
+ * and returns an absolute path usable as inputFileLocal.
  */
 export function SaveTempFileBase64(name: string, base64Data: string): $CancellablePromise<string> {
     return $Call.ByID(1591014420, name, base64Data);
 }
 
 /**
- * SendPhoto sends a local image file to a chat directly from Go.
+ * SendPhoto sends a local image file to a chat (or forum topic) from Go.
  */
-export function SendPhoto(chatID: number, filePath: string, caption: string): $CancellablePromise<void> {
-    return $Call.ByID(4195084352, chatID, filePath, caption);
+export function SendPhoto(chatID: number, filePath: string, caption: string, topicID: number): $CancellablePromise<void> {
+    return $Call.ByID(4195084352, chatID, filePath, caption, topicID);
 }
 
 /**
@@ -90,10 +81,6 @@ export function SendTdlibParameters(): $CancellablePromise<void> {
 
 export function SetApp(app: application$0.App | null, win: application$0.WebviewWindow | null): $CancellablePromise<void> {
     return $Call.ByID(2966979685, app, win);
-}
-
-export function SetPhoneNumber(phone: string): $CancellablePromise<void> {
-    return $Call.ByID(794380235, phone);
 }
 
 /**

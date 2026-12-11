@@ -4,11 +4,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
+	"time"
 
 	"teleggo/internal/tdlib"
 
@@ -24,11 +27,13 @@ type TDLibConfig struct {
 }
 
 type TeleggoService struct {
-	app    *application.App
-	window *application.WebviewWindow
-	client *tdlib.Client
-	config TDLibConfig
-	mu     sync.Mutex
+	app        *application.App
+	window     *application.WebviewWindow
+	client     *tdlib.Client
+	config     TDLibConfig
+	configPath string
+	filesDir   string
+	mu         sync.Mutex
 }
 
 func NewTeleggoService() *TeleggoService {
@@ -64,37 +69,127 @@ func (s *TeleggoService) CloseWindow() {
 	}
 }
 
+// userDataRoot returns a per-user writable directory for config/session data.
+func userDataRoot() string {
+	if dir, err := os.UserConfigDir(); err == nil && dir != "" {
+		return filepath.Join(dir, "TelegGo")
+	}
+	return filepath.Join(os.TempDir(), "TelegGo")
+}
+
+// executableDir returns the directory of the running binary.
+func executableDir() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	return filepath.Dir(exe)
+}
+
+func (s *TeleggoService) configCandidates() []string {
+	var candidates []string
+	if env := os.Getenv("TELEGGO_CONFIG"); env != "" {
+		candidates = append(candidates, env)
+	}
+	if exeDir := executableDir(); exeDir != "" {
+		candidates = append(candidates, filepath.Join(exeDir, "tdlib.config.json"))
+	}
+	candidates = append(candidates,
+		"tdlib.config.json",
+		filepath.Join("..", "tdlib.config.json"),
+		filepath.Join(userDataRoot(), "tdlib.config.json"),
+	)
+
+	seen := make(map[string]struct{}, len(candidates))
+	unique := candidates[:0]
+	for _, p := range candidates {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			abs = p
+		}
+		if _, ok := seen[abs]; ok {
+			continue
+		}
+		seen[abs] = struct{}{}
+		unique = append(unique, abs)
+	}
+	return unique
+}
+
+// ensureWritable creates dir and verifies that files can be written there.
+func ensureWritable(dir string) error {
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".write-test-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return nil
+}
+
+// resolveWritableDir resolves a (possibly relative) data directory. Relative
+// paths are kept next to the config file when that location is writable
+// (development), otherwise they fall back to the per-user data directory
+// (installed apps, where the install dir may be read-only).
+func resolveWritableDir(baseDir, dir string) string {
+	if filepath.IsAbs(dir) {
+		if err := ensureWritable(dir); err != nil {
+			log.Printf("cannot use data directory %s: %v", dir, err)
+		}
+		return dir
+	}
+	preferred := filepath.Join(baseDir, dir)
+	if err := ensureWritable(preferred); err == nil {
+		return preferred
+	}
+	fallback := filepath.Join(userDataRoot(), dir)
+	if err := ensureWritable(fallback); err != nil {
+		log.Printf("cannot create fallback data directory %s: %v", fallback, err)
+	}
+	return fallback
+}
+
+func (s *TeleggoService) applyPaths(cfg TDLibConfig, configPath string) TDLibConfig {
+	if cfg.DatabaseDirectory == "" {
+		cfg.DatabaseDirectory = "tdlib_data"
+	}
+	if cfg.FilesDirectory == "" {
+		cfg.FilesDirectory = "tdlib_files"
+	}
+	base := filepath.Dir(configPath)
+	cfg.DatabaseDirectory = resolveWritableDir(base, cfg.DatabaseDirectory)
+	cfg.FilesDirectory = resolveWritableDir(base, cfg.FilesDirectory)
+	s.configPath = configPath
+	s.filesDir = cfg.FilesDirectory
+	return cfg
+}
+
+func (s *TeleggoService) loadConfig() (TDLibConfig, string, error) {
+	for _, p := range s.configCandidates() {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var cfg TDLibConfig
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			return TDLibConfig{}, p, fmt.Errorf("invalid %s: %w", p, err)
+		}
+		return cfg, p, nil
+	}
+	return TDLibConfig{}, "", fmt.Errorf("tdlib.config.json not found (searched next to the executable, in the working directory and in %s)", userDataRoot())
+}
+
 // HasCredentials checks if tdlib.config.json has a valid api_id and api_hash.
 func (s *TeleggoService) HasCredentials() bool {
-	cfg, err := s.loadConfig()
+	cfg, _, err := s.loadConfig()
 	if err != nil {
 		return false
 	}
 	return cfg.APIID > 0 && cfg.APIHash != ""
-}
-
-func (s *TeleggoService) loadConfig() (TDLibConfig, error) {
-	candidates := []string{
-		"tdlib.config.json",
-		filepath.Join("..", "tdlib.config.json"),
-	}
-	for _, p := range candidates {
-		data, err := os.ReadFile(p)
-		if err == nil {
-			var cfg TDLibConfig
-			if err := json.Unmarshal(data, &cfg); err != nil {
-				return TDLibConfig{}, err
-			}
-			if cfg.DatabaseDirectory == "" {
-				cfg.DatabaseDirectory = "tdlib_data"
-			}
-			if cfg.FilesDirectory == "" {
-				cfg.FilesDirectory = "tdlib_files"
-			}
-			return cfg, nil
-		}
-	}
-	return TDLibConfig{}, fmt.Errorf("tdlib.config.json not found")
 }
 
 // Start initializes TDLib and starts the update loop.
@@ -106,17 +201,17 @@ func (s *TeleggoService) Start() error {
 		return nil
 	}
 
-	cfg, err := s.loadConfig()
+	cfg, path, err := s.loadConfig()
 	if err != nil {
 		return err
 	}
 	if cfg.APIID <= 0 || cfg.APIHash == "" {
-		return fmt.Errorf("api_id or api_hash is empty in tdlib.config.json")
+		return fmt.Errorf("api_id or api_hash is empty in %s", path)
 	}
-	s.config = cfg
+	s.config = s.applyPaths(cfg, path)
 
 	_, _ = tdlib.Execute(map[string]any{
-		"@type":           "setLogVerbosityLevel",
+		"@type":               "setLogVerbosityLevel",
 		"new_verbosity_level": 1,
 	})
 
@@ -163,25 +258,6 @@ func (s *TeleggoService) SendRaw(rawJSON string) error {
 	}
 	s.client.SendRaw(rawJSON)
 	return nil
-}
-
-func (s *TeleggoService) SetPhoneNumber(phone string) error {
-	return s.SendRaw(fmt.Sprintf(`{"@type":"setAuthenticationPhoneNumber","phone_number":%q}`, phone))
-}
-
-func (s *TeleggoService) CheckAuthCode(code string) error {
-	return s.SendRaw(fmt.Sprintf(`{"@type":"checkAuthenticationCode","code":%q}`, code))
-}
-
-func (s *TeleggoService) CheckPassword(password string) error {
-	return s.SendRaw(fmt.Sprintf(`{"@type":"checkAuthenticationPassword","password":%q}`, password))
-}
-
-func (s *TeleggoService) LoadChats(limit int) error {
-	if limit <= 0 {
-		limit = 30
-	}
-	return s.SendRaw(fmt.Sprintf(`{"@type":"loadChats","chat_list":{"@type":"chatListMain"},"limit":%d}`, limit))
 }
 
 // AddProxy configures and enables a proxy in TDLib (socks5, http, mtproto).
@@ -232,49 +308,94 @@ func (s *TeleggoService) ReadLocalFileDataURL(path string) (string, error) {
 	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data), nil
 }
 
-// SaveTempFileBase64 writes base64 file bytes into tdlib_files and returns a relative path for TDLib.
+func (s *TeleggoService) ensureFilesDir() string {
+	if s.filesDir != "" {
+		_ = os.MkdirAll(s.filesDir, 0755)
+		return s.filesDir
+	}
+	dir := filepath.Join(userDataRoot(), "tdlib_files")
+	_ = os.MkdirAll(dir, 0755)
+	return dir
+}
+
+// SaveTempFileBase64 writes base64 file bytes into the TDLib files directory
+// and returns an absolute path usable as inputFileLocal.
 func (s *TeleggoService) SaveTempFileBase64(name string, base64Data string) (string, error) {
 	raw, err := base64.StdEncoding.DecodeString(base64Data)
 	if err != nil {
 		return "", err
 	}
-	_ = os.MkdirAll("tdlib_files", 0755)
-	relPath := filepath.ToSlash(filepath.Join("tdlib_files", "upload_"+filepath.Base(name)))
-	if err := os.WriteFile(relPath, raw, 0600); err != nil {
+	base := filepath.Base(name)
+	if base == "." || base == string(filepath.Separator) || base == "" {
+		base = "upload.bin"
+	}
+	path := filepath.Join(s.ensureFilesDir(), fmt.Sprintf("upload_%d_%s", time.Now().UnixNano(), base))
+	if err := os.WriteFile(path, raw, 0600); err != nil {
 		return "", err
 	}
-	return relPath, nil
+	if abs, err := filepath.Abs(path); err == nil {
+		return abs, nil
+	}
+	return path, nil
 }
 
-// ReadClipboardImageBase64 reads an image or image file path from the Windows clipboard.
-func (s *TeleggoService) ReadClipboardImageBase64() (string, error) {
-	_ = os.MkdirAll("tdlib_files", 0755)
-	relPath := "tdlib_files/clip.png"
-	absPath, _ := filepath.Abs(relPath)
-	ps := fmt.Sprintf(
-		`Add-Type -AssemblyName System.Windows.Forms,System.Drawing; `+
-			`$img = [System.Windows.Forms.Clipboard]::GetImage(); `+
-			`if ($img -ne $null) { $img.Save('%s', [System.Drawing.Imaging.ImageFormat]::Png); Write-Output '%s'; exit 0 } `+
-			`$files = [System.Windows.Forms.Clipboard]::GetFileDropList(); `+
-			`if ($files -ne $null -and $files.Count -gt 0) { Write-Output $files[0]; exit 0 }`,
-		absPath, relPath,
-	)
-	out, err := exec.Command("powershell", "-NoProfile", "-STA", "-Command", ps).Output()
+const clipboardScript = `
+Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+$files = [System.Windows.Forms.Clipboard]::GetFileDropList()
+if ($files -ne $null -and $files.Count -gt 0) {
+  foreach ($f in $files) { Write-Output $f }
+  exit 0
+}
+$img = [System.Windows.Forms.Clipboard]::GetImage()
+if ($img -ne $null) {
+  $img.Save($env:TELEGGO_CLIP_IMAGE, [System.Drawing.Imaging.ImageFormat]::Png)
+  Write-Output $env:TELEGGO_CLIP_IMAGE
+  exit 0
+}
+exit 0
+`
+
+// ReadClipboardFiles returns absolute paths of files (or of an image saved
+// from the clipboard) currently copied in Explorer / another app. It returns
+// an error when the clipboard contains neither files nor an image.
+func (s *TeleggoService) ReadClipboardFiles() ([]string, error) {
+	imagePath := filepath.Join(s.ensureFilesDir(), fmt.Sprintf("clip_%d.png", time.Now().UnixNano()))
+
+	cmd := exec.Command("powershell", "-NoProfile", "-STA", "-Command", clipboardScript)
+	cmd.Env = append(os.Environ(), "TELEGGO_CLIP_IMAGE="+imagePath)
+	out, err := cmd.Output()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	res := string(out)
-	for len(res) > 0 && (res[len(res)-1] == '\n' || res[len(res)-1] == '\r') {
-		res = res[:len(res)-1]
+
+	seen := make(map[string]struct{})
+	var paths []string
+	for _, line := range strings.Split(string(out), "\n") {
+		p := strings.TrimRight(line, "\r")
+		if p == "" {
+			continue
+		}
+		abs, absErr := filepath.Abs(p)
+		if absErr != nil {
+			abs = p
+		}
+		if _, ok := seen[abs]; ok {
+			continue
+		}
+		if _, statErr := os.Stat(abs); statErr != nil {
+			continue
+		}
+		seen[abs] = struct{}{}
+		paths = append(paths, abs)
 	}
-	if res == "" {
-		return "", fmt.Errorf("no image in clipboard")
+	if len(paths) == 0 {
+		return nil, fmt.Errorf("clipboard has no files")
 	}
-	return res, nil
+	return paths, nil
 }
 
-// SendPhoto sends a local image file to a chat directly from Go.
-func (s *TeleggoService) SendPhoto(chatID int64, filePath string, caption string) error {
+// SendPhoto sends a local image file to a chat (or forum topic) from Go.
+func (s *TeleggoService) SendPhoto(chatID int64, filePath string, caption string, topicID int32) error {
 	if s.client == nil {
 		return fmt.Errorf("tdlib client not started")
 	}
@@ -291,9 +412,16 @@ func (s *TeleggoService) SendPhoto(chatID int64, filePath string, caption string
 			"text":  caption,
 		}
 	}
-	return s.client.Send(map[string]any{
+	req := map[string]any{
 		"@type":                 "sendMessage",
 		"chat_id":               chatID,
 		"input_message_content": content,
-	})
+	}
+	if topicID > 0 {
+		req["topic_id"] = map[string]any{
+			"@type":          "messageTopicForum",
+			"forum_topic_id": topicID,
+		}
+	}
+	return s.client.Send(req)
 }

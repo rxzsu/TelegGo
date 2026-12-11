@@ -1,8 +1,12 @@
 package tdlib
 
 /*
-#cgo CFLAGS: -I${SRCDIR}/../../../third_party/tdlib/tdlib-v1.8.72-windows-x64/include
-#cgo LDFLAGS: -L${SRCDIR}/../../../third_party/tdlib/tdlib-v1.8.72-windows-x64/lib -ltdjson
+// The "current" directory is populated by scripts/fetch-tdlib.sh (or Taskfile
+// task fetch:tdlib) and points at the prebuilt TDLib version selected for the
+// project. Keeping the path version-independent avoids editing this file on
+// every TDLib bump.
+#cgo CFLAGS: -I${SRCDIR}/../../../third_party/tdlib/current/include
+#cgo LDFLAGS: -L${SRCDIR}/../../../third_party/tdlib/current/lib -ltdjson
 #include <stdlib.h>
 #include "td/telegram/td_json_client.h"
 */
