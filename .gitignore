@@ -1,0 +1,15 @@
+# Secrets & local TDLib data
+teleggo/tdlib.config.json
+tdlib_data/
+tdlib_files/
+teleggo/tdlib_data/
+teleggo/tdlib_files/
+third_party/
+
+# Binaries & build artifacts
+*.exe
+*.dll
+*.syso
+teleggo/bin/
+teleggo/frontend/dist/
+teleggo/frontend/node_modules/
