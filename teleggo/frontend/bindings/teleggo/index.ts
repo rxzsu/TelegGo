@@ -5,3 +5,7 @@ import * as TeleggoService from "./teleggoservice.js";
 export {
     TeleggoService
 };
+
+export {
+    ProxySettings
+} from "./models.js";

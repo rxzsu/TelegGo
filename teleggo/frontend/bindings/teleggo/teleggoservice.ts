@@ -3,17 +3,28 @@
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
-import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wailsio/runtime";
+import { Call as $Call, CancellablePromise as $CancellablePromise, Create as $Create } from "@wailsio/runtime";
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
 import * as application$0 from "../github.com/wailsapp/wails/v3/pkg/application/models.js";
+
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
+import * as $models from "./models.js";
 
 /**
  * AddProxy configures and enables a proxy in TDLib (socks5, http, mtproto).
  */
 export function AddProxy(server: string, port: number, proxyType: string, username: string, password: string, secret: string): $CancellablePromise<void> {
     return $Call.ByID(2951314139, server, port, proxyType, username, password, secret);
+}
+
+/**
+ * CleanupTempFiles removes stale upload/clip files from previous sessions.
+ */
+export function CleanupTempFiles(): $CancellablePromise<void> {
+    return $Call.ByID(3960296259);
 }
 
 export function CloseWindow(): $CancellablePromise<void> {
@@ -28,6 +39,16 @@ export function HasCredentials(): $CancellablePromise<boolean> {
 }
 
 /**
+ * LoadProxySettings reads saved proxy credentials from the user data
+ * directory. A missing file is not an error: an empty struct is returned.
+ */
+export function LoadProxySettings(): $CancellablePromise<$models.ProxySettings> {
+    return $Call.ByID(4117310167).then(($result: any) => {
+        return $$createType0($result);
+    });
+}
+
+/**
  * Window controls (for frameless iOS-style UI without traffic lights)
  */
 export function MinimizeWindow(): $CancellablePromise<void> {
@@ -39,15 +60,27 @@ export function MinimizeWindow(): $CancellablePromise<void> {
  * from the clipboard) currently copied in Explorer / another app. It returns
  * an error when the clipboard contains neither files nor an image.
  */
-export function ReadClipboardFiles(): $CancellablePromise<string[] | null> {
-    return $Call.ByID(1118343815);
+export function ReadClipboardFiles(): $CancellablePromise<string[]> {
+    return $Call.ByID(1118343815).then(($result: any) => {
+        return $$createType1($result);
+    });
 }
 
 /**
- * ReadLocalFileDataURL reads a downloaded TDLib file and returns a base64 data URL.
+ * ReadLocalFileDataURL reads a downloaded TDLib file and returns a base64 data
+ * URL. Images are downscaled first: the frontend keeps these URLs in an LRU
+ * cache, so full-resolution files would otherwise stay in memory indefinitely.
  */
 export function ReadLocalFileDataURL(path: string): $CancellablePromise<string> {
     return $Call.ByID(4127981292, path);
+}
+
+/**
+ * SaveProxySettings stores proxy credentials outside the webview storage with
+ * owner-only permissions instead of leaving the password in localStorage.
+ */
+export function SaveProxySettings(settings: $models.ProxySettings): $CancellablePromise<void> {
+    return $Call.ByID(2326902416, settings);
 }
 
 /**
@@ -84,6 +117,13 @@ export function SetApp(app: application$0.App | null, win: application$0.Webview
 }
 
 /**
+ * Shutdown stops the TDLib receive loop and cleans up temporary files.
+ */
+export function Shutdown(): $CancellablePromise<void> {
+    return $Call.ByID(2067181864);
+}
+
+/**
  * Start initializes TDLib and starts the update loop.
  */
 export function Start(): $CancellablePromise<void> {
@@ -93,3 +133,7 @@ export function Start(): $CancellablePromise<void> {
 export function ToggleMaximizeWindow(): $CancellablePromise<void> {
     return $Call.ByID(57273648);
 }
+
+// Private type creation functions
+const $$createType0 = $models.ProxySettings.createFrom;
+const $$createType1 = $Create.Array($Create.Any);

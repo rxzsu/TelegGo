@@ -1,3 +1,4 @@
+@import "katex/dist/katex.min.css";
 @import "tailwindcss";
 
 @layer base {
@@ -98,6 +99,77 @@
     transparent 100%
   );
   pointer-events: none;
+}
+
+/* Rich text / rich messages / KaTeX */
+.rich-text a {
+  color: #64d2ff;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.rich-text code {
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.28);
+  padding: 1px 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.9em;
+}
+.rich-text pre {
+  margin: 0.25rem 0;
+  overflow-x: auto;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.32);
+  padding: 6px 8px;
+}
+.rich-text pre code {
+  background: transparent;
+  padding: 0;
+}
+.rich-text blockquote {
+  margin: 0.25rem 0;
+  border-left: 2px solid rgba(10, 132, 255, 0.7);
+  padding-left: 8px;
+  color: inherit;
+}
+.rich-text h2,
+.rich-text h3,
+.rich-text h4 {
+  margin: 0.2rem 0;
+  font-weight: 600;
+}
+.rich-text hr {
+  margin: 0.35rem 0;
+  border-color: rgba(255, 255, 255, 0.18);
+}
+.rich-text table {
+  border-collapse: collapse;
+  margin: 0.25rem 0;
+  font-size: 0.9em;
+}
+.rich-text td {
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  padding: 2px 6px;
+}
+.rich-text .rt-header-cell {
+  font-weight: 600;
+}
+.rich-text .rt-muted {
+  opacity: 0.65;
+}
+.rich-text .rt-spoiler {
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.3);
+  color: transparent;
+  cursor: pointer;
+}
+.rich-text .rt-spoiler:hover {
+  color: inherit;
+  background: rgba(255, 255, 255, 0.12);
+}
+.rich-text .katex-display {
+  margin: 0.35rem 0;
+  overflow-x: auto;
+  overflow-y: hidden;
 }
 
 /* Subtle Apple-like scrollbar */

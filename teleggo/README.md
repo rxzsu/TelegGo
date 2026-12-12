@@ -9,10 +9,12 @@
 - список чатов: пины, непрочитанные, архив, личные чаты, боты;
 - история сообщений с подгрузкой, разделители дат, тики прочтения;
 - форумы: список тем и отдельная история каждой темы;
-- отправка текста, фото, документов; вставка изображений и файлов из буфера обмена;
-- реакции, ответы на сообщения, удаление;
+- отправка текста, фото, документов; файлы и скрины из буфера обмена попадают в черновик — можно дописать подпись и убрать лишнее перед отправкой;
+- rich text: entities (bold/italic/code/ссылки/mention), rich messages и LaTeX через KaTeX;
+- реакции, ответы, редактирование и пересылка сообщений, удаление;
+- drag & drop файлов, горячие клавиши (Esc, Ctrl+Enter, Ctrl+F);
 - статусы пользователей, «печатает…», mute;
-- SOCKS5 / HTTP / MTProto прокси с сохранением настроек.
+- SOCKS5 / HTTP / MTProto прокси; учётные данные хранятся в `%APPDATA%\TelegGo\proxy.json` с правами 0600, а не в localStorage.
 
 ## Требования
 
@@ -113,17 +115,35 @@ bun scripts/gen_tdlib.ts
 main.go                      точка входа Wails, окно и событие tdlib:update
 teleggo_service.go           Go-сервис: конфиг, TDLib, прокси, файлы, буфер обмена
 internal/tdlib/client.go     cgo-обёртка tdjson
+internal/media/media.go      ресайз изображений перед base64-кэшированием
 scripts/fetch-tdlib.sh       загрузка prebuilt TDLib (Git Bash/CI)
 scripts/fetch-tdlib.ps1      то же для Windows PowerShell
 scripts/gen_tdlib.ts         генератор frontend/src/tdlib/api.ts
-frontend/src/App.vue         весь UI и авторизация
+frontend/src/App.vue         только оркестрация экранов (auth / чаты)
+frontend/src/components/     TitleBar, AuthView, ChatSidebar, ChatView,
+                             MessageBubble, ImagePreview
 frontend/src/stores/         Pinia-стор: чаты, сообщения, темы, реакции
+frontend/src/stores/telegram/  контроллер медиа-кэша (вынесен из стора)
+frontend/src/utils/          хелперы телеграма, форматирования и rich text/KaTeX
 frontend/src/tdlib/api.ts    автогенерируемые методы TDLib
-build/                       Wails-шаблоны сборки (Windows/macOS/Linux/iOS/Android)
+build/                       Wails-шаблоны сборки (Windows/macOS/Linux)
 ```
+
+## Тесты
+
+```bash
+task test
+# или по отдельности:
+go test ./...
+cd frontend && bun test
+```
+
+Go-тесты покрывают хелперы конфига/путей, определение платформы и ресайз
+изображений; фронтенд-тесты — чистые хелперы стора и форматирования.
 
 ## Ограничения
 
 - основная платформа — Windows: cgo-путь и работа с буфером обмена завязаны на неё;
-- история сообщений и медиа хранятся в памяти сессии (медиа-кэш ограничен LRU);
-- тестов пока нет.
+- история сообщений хранится в памяти сессии; медиа-кэш ограничен LRU (250
+  записей), а изображения перед кэшированием уменьшаются до 900 px по длинной
+  стороне — полноразмерные фото в памяти не держатся.

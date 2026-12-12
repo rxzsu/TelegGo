@@ -1,0 +1,541 @@
+<script setup lang="ts">
+import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useTelegramStore, type MessageItem } from '../stores/telegram'
+import { TeleggoService } from '../../bindings/teleggo'
+import { formatDateLabel, getInitials } from '../utils/format'
+import MessageBubble from './MessageBubble.vue'
+import ImagePreview from './ImagePreview.vue'
+
+const tg = useTelegramStore()
+
+interface PendingAttachment {
+  id: number
+  path: string
+  name: string
+  kind: 'photo' | 'document'
+  previewUrl?: string
+}
+
+const messageInput = ref('')
+const previewImageUrl = ref<string | null>(null)
+const messagesRef = ref<HTMLElement | null>(null)
+const fileInputRef = ref<HTMLInputElement | null>(null)
+const messageInputRef = ref<HTMLInputElement | null>(null)
+const showScrollDown = ref(false)
+const isDragging = ref(false)
+const editingMessage = ref<MessageItem | null>(null)
+const forwardingMessage = ref<MessageItem | null>(null)
+const forwardTarget = ref<number | null>(null)
+const pendingAttachments = ref<PendingAttachment[]>([])
+let attachmentSeq = 0
+
+const scrollToBottom = (smooth = true) => {
+  nextTick(() => {
+    const el = messagesRef.value
+    if (!el) return
+    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' })
+    showScrollDown.value = false
+  })
+}
+
+const onMessagesScroll = () => {
+  const el = messagesRef.value
+  if (!el) return
+  const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+  showScrollDown.value = distFromBottom > 180
+  if (el.scrollTop < 40 && tg.activeChatId) {
+    tg.loadMoreHistory(tg.activeChatId)
+  }
+}
+
+const onPreview = (url: string) => {
+  previewImageUrl.value = url
+}
+
+const onReply = (chatId: number, messageId: number) => {
+  const msg = tg.activeMessages.find((m) => m.id === messageId && m.chatId === chatId)
+  if (msg) tg.replyingTo = msg
+}
+
+const onReact = (msg: { chatId: number; id: number }, emoji: string) => {
+  tg.toggleReaction(msg.chatId, msg.id, emoji)
+}
+
+const onEdit = (msg: MessageItem) => {
+  editingMessage.value = msg
+  pendingAttachments.value = []
+  messageInput.value = msg.text
+  focusInput()
+}
+
+const cancelEdit = () => {
+  editingMessage.value = null
+  messageInput.value = ''
+}
+
+const onForward = (msg: MessageItem) => {
+  forwardingMessage.value = msg
+  forwardTarget.value = null
+}
+
+const confirmForward = async () => {
+  const msg = forwardingMessage.value
+  if (!msg || !forwardTarget.value) return
+  await tg.forwardMessage(msg.chatId, msg.id, forwardTarget.value)
+  forwardingMessage.value = null
+}
+
+watch(
+  () => tg.activeChatId,
+  () => {
+    // Drafts belong to a single chat and must not leak into another one.
+    pendingAttachments.value = []
+    editingMessage.value = null
+    forwardingMessage.value = null
+    messageInput.value = ''
+    scrollToBottom(false)
+  }
+)
+
+watch(
+  () => tg.activeMessages.length,
+  () => {
+    if (!showScrollDown.value) scrollToBottom(true)
+  }
+)
+
+const imageExtensions = /\.(png|jpe?g|gif|webp|bmp|heic|avif)$/i
+
+const isImageFile = (file: File) =>
+  file.type.startsWith('image/') || imageExtensions.test(file.name)
+
+const isImagePath = (path: string) => imageExtensions.test(path)
+
+const focusInput = () => nextTick(() => messageInputRef.value?.focus())
+
+const removeAttachment = (id: number) => {
+  pendingAttachments.value = pendingAttachments.value.filter((a) => a.id !== id)
+  focusInput()
+}
+
+const stagePath = async (path: string, name: string, kind: 'photo' | 'document') => {
+  if (pendingAttachments.value.some((a) => a.path === path)) return
+  const attachment: PendingAttachment = { id: ++attachmentSeq, path, name, kind }
+  if (kind === 'photo') {
+    try {
+      attachment.previewUrl = await TeleggoService.ReadLocalFileDataURL(path)
+    } catch {
+      // Keep the draft even if the thumbnail cannot be generated.
+    }
+  }
+  pendingAttachments.value.push(attachment)
+  focusInput()
+}
+
+const stageFile = async (file: File) => {
+  try {
+    const base64 = await new Promise<string | null>((resolve) => {
+      const reader = new FileReader()
+      reader.onload = () => {
+        const res = reader.result as string
+        resolve(res.split(',')[1] ?? null)
+      }
+      reader.onerror = () => resolve(null)
+      reader.readAsDataURL(file)
+    })
+    if (!base64) return
+    const kind = isImageFile(file) ? 'photo' : 'document'
+    const name = file.name || (kind === 'photo' ? 'screenshot.png' : 'file.bin')
+    const path = await TeleggoService.SaveTempFileBase64(name, base64)
+    await stagePath(path, name, kind)
+  } catch (e) {
+    tg.notifyError(e instanceof Error ? e.message : String(e))
+  }
+}
+
+const stageClipboardPaths = async (paths: string[]) => {
+  for (const path of paths) {
+    const name = path.split(/[\\/]/).pop() || 'file'
+    await stagePath(path, name, isImagePath(path) ? 'photo' : 'document')
+  }
+}
+
+const handleSend = async () => {
+  const text = messageInput.value
+  const attachments = [...pendingAttachments.value]
+  if (!text.trim() && attachments.length === 0) return
+
+  messageInput.value = ''
+  pendingAttachments.value = []
+  try {
+    if (editingMessage.value) {
+      const messageId = editingMessage.value.id
+      editingMessage.value = null
+      await tg.editMessage(messageId, text)
+    } else if (attachments.length === 0) {
+      await tg.sendMessage(text)
+    } else {
+      // The caption belongs to the first attachment, as in other messengers.
+      for (let i = 0; i < attachments.length; i++) {
+        const attachment = attachments[i]
+        const caption = i === 0 ? text : ''
+        if (attachment.kind === 'photo') {
+          await tg.sendPhoto(attachment.path, caption)
+        } else {
+          await tg.sendDocument(attachment.path, caption)
+        }
+      }
+    }
+    scrollToBottom()
+  } catch (e) {
+    tg.notifyError(e instanceof Error ? e.message : String(e))
+  }
+}
+
+const handlePaste = async (e: ClipboardEvent) => {
+  if (!tg.activeChatId) return
+
+  // Some WebView2 versions expose copied files as DOM File objects.
+  const files = Array.from(e.clipboardData?.files ?? []).filter((f) => f.size > 0)
+  if (files.length > 0) {
+    e.preventDefault()
+    for (const file of files) {
+      await stageFile(file)
+    }
+    return
+  }
+
+  const imageFiles: File[] = []
+  const items = e.clipboardData?.items
+  if (items) {
+    for (const item of Array.from(items)) {
+      if (item.kind !== 'file' || !item.type.startsWith('image/')) continue
+      const file = item.getAsFile()
+      if (file && file.size > 0) imageFiles.push(file)
+    }
+  }
+  if (imageFiles.length > 0) {
+    e.preventDefault()
+    for (const file of imageFiles) {
+      await stageFile(file)
+    }
+    return
+  }
+
+  // Let the browser handle ordinary text pasting into the focused input.
+  if ((e.clipboardData?.getData('text/plain') ?? '').trim()) return
+
+  // WebView2 does not expose Explorer file drops / screenshots to the DOM.
+  // preventDefault must happen synchronously, before awaiting the backend.
+  e.preventDefault()
+  try {
+    const paths = await TeleggoService.ReadClipboardFiles()
+    if (paths?.length) await stageClipboardPaths(paths)
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e)
+    if (!msg.includes('clipboard has no files')) {
+      tg.notifyError('Не удалось прочитать буфер обмена')
+    }
+  }
+}
+
+const handleKeydown = (e: KeyboardEvent) => {
+  if (e.key === 'Escape') {
+    if (previewImageUrl.value) previewImageUrl.value = null
+    else if (forwardingMessage.value) forwardingMessage.value = null
+    else if (editingMessage.value) cancelEdit()
+    else if (pendingAttachments.value.length) pendingAttachments.value = []
+    else if (tg.replyingTo) tg.replyingTo = null
+    return
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && tg.activeChatId) {
+    e.preventDefault()
+    void handleSend()
+    return
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+    e.preventDefault()
+    const search = document.querySelector<HTMLInputElement>('[data-search-input]')
+    search?.focus()
+    search?.select()
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('paste', handlePaste)
+  window.addEventListener('keydown', handleKeydown)
+})
+onUnmounted(() => {
+  window.removeEventListener('paste', handlePaste)
+  window.removeEventListener('keydown', handleKeydown)
+})
+
+const handleFileSelect = async (e: Event) => {
+  const input = e.target as HTMLInputElement
+  const files = Array.from(input.files ?? [])
+  for (const file of files) {
+    await stageFile(file)
+  }
+  input.value = ''
+}
+
+const onDragOver = (e: DragEvent) => {
+  if (!Array.from(e.dataTransfer?.types ?? []).includes('Files')) return
+  e.preventDefault()
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+  isDragging.value = true
+}
+
+const onDragLeave = (e: DragEvent) => {
+  if (e.currentTarget && e.relatedTarget && (e.currentTarget as HTMLElement).contains(e.relatedTarget as Node)) return
+  isDragging.value = false
+}
+
+const onDrop = async (e: DragEvent) => {
+  isDragging.value = false
+  const files = Array.from(e.dataTransfer?.files ?? [])
+  for (const file of files) {
+    await stageFile(file)
+  }
+}
+
+const shouldShowDate = (idx: number) => {
+  const list = tg.activeMessages
+  if (idx === 0) return true
+  const prev = new Date(list[idx - 1].date * 1000).toDateString()
+  const curr = new Date(list[idx].date * 1000).toDateString()
+  return prev !== curr
+}
+</script>
+
+<template>
+  <section
+    class="relative flex flex-1 flex-col bg-[#09090b] bg-[radial-gradient(ellipse_at_top_right,_rgba(10,132,255,0.04),_transparent_50%)]"
+    @dragover="onDragOver"
+    @dragleave="onDragLeave"
+    @drop.prevent="onDrop"
+  >
+    <div
+      v-if="tg.authError"
+      class="absolute left-1/2 top-20 z-30 -translate-x-1/2 rounded-full border border-rose-500/30 bg-rose-500/20 px-4 py-1.5 text-xs text-rose-200 backdrop-blur-md"
+    >
+      {{ tg.authError }}
+    </div>
+
+    <div v-if="!tg.activeChatId" class="flex flex-1 flex-col items-center justify-center gap-3 text-white/35">
+      <div class="flex h-14 w-14 items-center justify-center rounded-3xl bg-white/[0.04] text-white/25">
+        <svg class="h-7 w-7" viewBox="0 0 24 24" fill="currentColor">
+          <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm4.64 6.8c-.15 1.58-.8 5.42-1.13 7.19-.14.75-.42 1-.68 1.03-.58.05-1.02-.38-1.58-.75-.88-.58-1.38-.94-2.23-1.5-.99-.65-.35-1.01.22-1.59.15-.15 2.71-2.48 2.76-2.69a.2.2 0 00-.05-.18c-.06-.05-.14-.03-.21-.02-.09.02-1.49.95-4.22 2.79-.4.27-.76.41-1.08.4-.36-.01-1.04-.2-1.55-.37-.63-.2-1.12-.31-1.08-.66.02-.18.27-.36.74-.55 2.92-1.27 4.86-2.11 5.83-2.51 2.78-1.16 3.35-1.36 3.73-1.36.08 0 .27.02.39.12.1.08.13.19.14.27-.01.06.01.24 0 .38z"/>
+        </svg>
+      </div>
+      <div class="rounded-full bg-white/[0.04] px-4 py-1.5 text-xs">Выбери чат, чтобы начать общение</div>
+    </div>
+
+    <template v-else>
+      <div class="chat-header-vibrancy pointer-events-none absolute inset-x-0 top-0 z-10 flex items-center justify-center px-4 pb-4 pt-3">
+        <div class="pointer-events-auto flex items-center gap-3 rounded-2xl border border-white/15 bg-[#1c1c20]/50 px-4 py-2 shadow-2xl backdrop-blur-[8px]">
+          <img
+            v-if="tg.activeChat?.avatarUrl"
+            :src="tg.activeChat.avatarUrl"
+            :alt="tg.activeChat.title"
+            class="h-9 w-9 rounded-full object-cover ring-1 ring-white/10"
+          />
+          <div v-else class="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-xs font-semibold">
+            {{ getInitials(tg.activeChat?.title || '') }}
+          </div>
+          <div class="text-center">
+            <div class="text-[14px] font-semibold tracking-tight text-white">{{ tg.activeChat?.title }}</div>
+            <div
+              :class="[
+                'text-[11px]',
+                (tg.activeChatId && tg.typingChats[tg.activeChatId]) ||
+                (tg.activeChat?.privateUserId && tg.userStatuses[tg.activeChat.privateUserId] === 'в сети')
+                  ? 'text-[#0a84ff]'
+                  : 'text-white/50',
+              ]"
+            >
+              {{
+                tg.activeChatId && tg.typingChats[tg.activeChatId]
+                  ? tg.typingChats[tg.activeChatId]
+                  : tg.activeChat?.isForum
+                    ? 'Форум'
+                    : tg.activeChat?.isPrivate
+                      ? tg.userStatuses[tg.activeChat.privateUserId || 0] || 'был(а) недавно'
+                      : 'Группа / Канал'
+              }}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div
+        ref="messagesRef"
+        @scroll="onMessagesScroll"
+        class="flex flex-1 flex-col gap-1.5 overflow-y-auto px-5 pb-20 pt-20"
+      >
+        <div class="mt-auto" />
+        <template v-for="(msg, idx) in tg.activeMessages" :key="msg.id">
+          <div v-if="shouldShowDate(idx)" class="my-2 self-center rounded-full bg-white/[0.06] px-3 py-1 text-[11px] text-white/60">
+            {{ formatDateLabel(msg.date) }}
+          </div>
+          <MessageBubble
+            :msg="msg"
+            :show-sender="!msg.isOutgoing && !tg.activeChat?.isPrivate"
+            :is-read="tg.isMessageRead(msg.id)"
+            @preview="onPreview"
+            @reply="onReply(msg.chatId, msg.id)"
+            @remove="tg.deleteMessage(msg.chatId, msg.id)"
+            @react="onReact(msg, $event)"
+            @edit="onEdit(msg)"
+            @forward="onForward(msg)"
+          />
+        </template>
+      </div>
+
+      <button
+        v-if="showScrollDown"
+        @click="scrollToBottom(true)"
+        class="absolute bottom-20 right-5 z-10 flex h-9 w-9 items-center justify-center rounded-full border border-white/15 bg-[#1c1c20]/70 text-sm text-white/85 shadow-xl backdrop-blur-md transition hover:bg-[#1c1c20]"
+        title="Вниз"
+      >
+        ↓
+      </button>
+
+      <div
+        v-if="tg.activeChat && !tg.activeChat.canSendMessages"
+        class="pointer-events-none absolute bottom-0 left-0 right-0 z-10 flex justify-center px-4 pb-3.5 pt-2"
+      >
+        <button
+          @click="tg.toggleMute(tg.activeChat.id)"
+          class="pointer-events-auto rounded-full border border-white/15 bg-[#1c1c20]/45 px-6 py-2.5 text-[13px] font-medium text-white/90 shadow-xl backdrop-blur-md transition hover:bg-[#1c1c20]/65 active:scale-95"
+        >
+          {{ tg.activeChat.isMuted ? 'Включить звук' : 'Выключить звук' }}
+        </button>
+      </div>
+
+      <form v-else @submit.prevent="handleSend" class="chat-input-vibrancy pointer-events-none absolute bottom-0 left-0 right-0 z-10 px-4 pb-3.5 pt-2">
+        <div
+          v-if="editingMessage"
+          class="pointer-events-auto mb-2 flex items-center justify-between rounded-2xl border-l-2 border-[#30d158] bg-[#1c1c20]/45 px-3.5 py-2 text-xs backdrop-blur-md"
+        >
+          <span class="font-medium text-[#30d158]">Редактирование сообщения</span>
+          <button type="button" @click="cancelEdit" class="text-white/50 hover:text-white">✕</button>
+        </div>
+        <div
+          v-if="tg.replyingTo"
+          class="pointer-events-auto mb-2 flex items-center justify-between rounded-2xl border-l-2 border-[#0a84ff] bg-[#1c1c20]/45 px-3.5 py-2 text-xs backdrop-blur-md"
+        >
+          <div class="min-w-0">
+            <div class="font-medium text-[#0a84ff]">Ответ на {{ tg.replyingTo.senderName || 'сообщение' }}</div>
+            <div class="truncate text-white/55">{{ tg.replyingTo.text || '[Медиа]' }}</div>
+          </div>
+          <button type="button" @click="tg.replyingTo = null" class="ml-2 text-white/50 hover:text-white">✕</button>
+        </div>
+
+        <div v-if="pendingAttachments.length" class="pointer-events-auto mb-2 flex flex-wrap gap-2">
+          <div
+            v-for="attachment in pendingAttachments"
+            :key="attachment.id"
+            class="flex items-center gap-2 rounded-xl border border-white/15 bg-[#1c1c20]/75 py-1.5 pl-1.5 pr-2 shadow-lg backdrop-blur-md"
+          >
+            <img
+              v-if="attachment.previewUrl"
+              :src="attachment.previewUrl"
+              :alt="attachment.name"
+              class="h-10 w-10 shrink-0 rounded-lg object-cover"
+            />
+            <div
+              v-else
+              class="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-white/10 text-[9px] uppercase text-white/60"
+            >
+              файл
+            </div>
+            <span class="max-w-[110px] truncate text-[11px] text-white/70">{{ attachment.name }}</span>
+            <button
+              type="button"
+              @click="removeAttachment(attachment.id)"
+              class="text-white/50 transition hover:text-white"
+              title="Убрать из черновика"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+
+        <div class="pointer-events-auto flex items-center gap-2 rounded-full border border-white/15 bg-[#1c1c20]/40 px-3 py-1.5 shadow-xl backdrop-blur-md focus-within:border-[#0a84ff]/60">
+          <input ref="fileInputRef" type="file" multiple class="hidden" @change="handleFileSelect" />
+          <button
+            type="button"
+            @click="fileInputRef?.click()"
+            class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-white/60 transition hover:bg-white/10 hover:text-white"
+            title="Прикрепить файл"
+          >
+            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <input
+            ref="messageInputRef"
+            v-model="messageInput"
+            type="text"
+            placeholder="Сообщение..."
+            class="flex-1 bg-transparent py-1.5 text-[14px] text-white outline-none placeholder:text-white/35"
+          />
+          <button
+            type="submit"
+            class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#0a84ff] text-white transition hover:bg-[#0a84ff]/90 active:scale-90"
+            title="Отправить"
+          >
+            <svg class="h-4 w-4 translate-x-[0.5px]" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z" />
+            </svg>
+          </button>
+        </div>
+      </form>
+    </template>
+
+    <div
+      v-if="forwardingMessage"
+      class="fixed inset-0 z-40 flex items-center justify-center bg-black/70 p-6 backdrop-blur-sm"
+      @click.self="forwardingMessage = null"
+    >
+      <div class="ios-glass w-full max-w-sm rounded-2xl border border-white/10 bg-[#141417]/95 p-4 shadow-2xl">
+        <div class="mb-3 flex items-center justify-between">
+          <h3 class="text-sm font-semibold text-white">Переслать сообщение</h3>
+          <button type="button" @click="forwardingMessage = null" class="text-white/50 hover:text-white">✕</button>
+        </div>
+        <div class="max-h-72 space-y-1 overflow-y-auto pr-1">
+          <button
+            v-for="chat in tg.allChats"
+            :key="chat.id"
+            type="button"
+            @click="forwardTarget = chat.id"
+            :class="[
+              'flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] transition',
+              forwardTarget === chat.id ? 'bg-[#0a84ff]/25 text-white' : 'text-white/80 hover:bg-white/[0.06]',
+            ]"
+          >
+            {{ chat.title }}
+          </button>
+        </div>
+        <button
+          type="button"
+          :disabled="!forwardTarget"
+          @click="confirmForward"
+          class="mt-3 w-full rounded-xl bg-[#0a84ff] py-2 text-xs font-medium text-white transition hover:bg-[#0a84ff]/90 disabled:opacity-40"
+        >
+          Переслать
+        </button>
+      </div>
+    </div>
+
+    <div
+      v-if="isDragging"
+      class="pointer-events-none absolute inset-3 z-30 flex items-center justify-center rounded-3xl border-2 border-dashed border-[#0a84ff]/70 bg-[#0a84ff]/10 text-sm font-medium text-white backdrop-blur-sm"
+    >
+      Отпусти файлы — добавлю в черновик
+    </div>
+
+    <ImagePreview :url="previewImageUrl" @close="previewImageUrl = null" />
+  </section>
+</template>

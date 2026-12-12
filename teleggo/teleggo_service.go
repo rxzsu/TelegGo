@@ -5,14 +5,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 
+	"teleggo/internal/media"
 	"teleggo/internal/tdlib"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -24,6 +25,37 @@ type TDLibConfig struct {
 	UseTestDC         bool   `json:"use_test_dc"`
 	DatabaseDirectory string `json:"database_directory"`
 	FilesDirectory    string `json:"files_directory"`
+}
+
+const (
+	appName    = "TelegGo"
+	appVersion = "0.1.0"
+)
+
+// platformName returns a human-readable OS name for TDLib parameters instead
+// of hardcoding the platform the binary was first built on.
+func platformName() string {
+	switch runtime.GOOS {
+	case "windows":
+		return "Windows"
+	case "darwin":
+		return "macOS"
+	case "ios":
+		return "iOS"
+	case "android":
+		return "Android"
+	default:
+		return runtime.GOOS
+	}
+}
+
+type ProxySettings struct {
+	Type     string `json:"type"`
+	Server   string `json:"server"`
+	Port     int    `json:"port"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+	Secret   string `json:"secret"`
 }
 
 type TeleggoService struct {
@@ -43,6 +75,41 @@ func NewTeleggoService() *TeleggoService {
 func (s *TeleggoService) SetApp(app *application.App, win *application.WebviewWindow) {
 	s.app = app
 	s.window = win
+}
+
+// CleanupTempFiles removes stale upload/clip files from previous sessions.
+func (s *TeleggoService) CleanupTempFiles() {
+	dir := s.filesDir
+	if dir == "" {
+		dir = filepath.Join(userDataRoot(), "tdlib_files")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, "upload_") && !strings.HasPrefix(name, "clip_") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || time.Since(info.ModTime()) <= 24*time.Hour {
+			continue
+		}
+		_ = os.Remove(filepath.Join(dir, name))
+	}
+}
+
+// Shutdown stops the TDLib receive loop and cleans up temporary files.
+func (s *TeleggoService) Shutdown() {
+	s.mu.Lock()
+	client := s.client
+	s.client = nil
+	s.mu.Unlock()
+	if client != nil {
+		client.Close()
+	}
+	s.CleanupTempFiles()
 }
 
 // Window controls (for frameless iOS-style UI without traffic lights)
@@ -209,6 +276,7 @@ func (s *TeleggoService) Start() error {
 		return fmt.Errorf("api_id or api_hash is empty in %s", path)
 	}
 	s.config = s.applyPaths(cfg, path)
+	s.CleanupTempFiles()
 
 	_, _ = tdlib.Execute(map[string]any{
 		"@type":               "setLogVerbosityLevel",
@@ -245,9 +313,9 @@ func (s *TeleggoService) SendTdlibParameters() error {
 		"api_id":                 s.config.APIID,
 		"api_hash":               s.config.APIHash,
 		"system_language_code":   "ru",
-		"device_model":           "TelegGo Desktop",
-		"system_version":         "Windows",
-		"application_version":    "0.1.0",
+		"device_model":           appName,
+		"system_version":         platformName() + " (" + runtime.GOARCH + ")",
+		"application_version":    appVersion,
 	})
 }
 
@@ -298,14 +366,46 @@ func (s *TeleggoService) AddProxy(server string, port int, proxyType string, use
 	})
 }
 
-// ReadLocalFileDataURL reads a downloaded TDLib file and returns a base64 data URL.
-func (s *TeleggoService) ReadLocalFileDataURL(path string) (string, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
+func proxySettingsPath() string {
+	return filepath.Join(userDataRoot(), "proxy.json")
+}
+
+// LoadProxySettings reads saved proxy credentials from the user data
+// directory. A missing file is not an error: an empty struct is returned.
+func (s *TeleggoService) LoadProxySettings() (ProxySettings, error) {
+	data, err := os.ReadFile(proxySettingsPath())
+	if os.IsNotExist(err) {
+		return ProxySettings{}, nil
 	}
-	mime := http.DetectContentType(data)
-	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data), nil
+	if err != nil {
+		return ProxySettings{}, err
+	}
+	var settings ProxySettings
+	if err := json.Unmarshal(data, &settings); err != nil {
+		return ProxySettings{}, err
+	}
+	return settings, nil
+}
+
+// SaveProxySettings stores proxy credentials outside the webview storage with
+// owner-only permissions instead of leaving the password in localStorage.
+func (s *TeleggoService) SaveProxySettings(settings ProxySettings) error {
+	dir := userDataRoot()
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(settings, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(proxySettingsPath(), data, 0600)
+}
+
+// ReadLocalFileDataURL reads a downloaded TDLib file and returns a base64 data
+// URL. Images are downscaled first: the frontend keeps these URLs in an LRU
+// cache, so full-resolution files would otherwise stay in memory indefinitely.
+func (s *TeleggoService) ReadLocalFileDataURL(path string) (string, error) {
+	return media.DataURL(path, media.MaxSide)
 }
 
 func (s *TeleggoService) ensureFilesDir() string {
@@ -340,38 +440,54 @@ func (s *TeleggoService) SaveTempFileBase64(name string, base64Data string) (str
 }
 
 const clipboardScript = `
-Add-Type -AssemblyName System.Windows.Forms,System.Drawing
-$files = [System.Windows.Forms.Clipboard]::GetFileDropList()
-if ($files -ne $null -and $files.Count -gt 0) {
-  foreach ($f in $files) { Write-Output $f }
-  exit 0
-}
-$img = [System.Windows.Forms.Clipboard]::GetImage()
-if ($img -ne $null) {
-  $img.Save($env:TELEGGO_CLIP_IMAGE, [System.Drawing.Imaging.ImageFormat]::Png)
-  Write-Output $env:TELEGGO_CLIP_IMAGE
-  exit 0
-}
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+try {
+  $files = [System.Windows.Forms.Clipboard]::GetFileDropList()
+  if ($null -ne $files -and $files.Count -gt 0) {
+    foreach ($f in $files) { Write-Output $f }
+    exit 0
+  }
+} catch { }
+
+try {
+  $img = [System.Windows.Forms.Clipboard]::GetImage()
+  if ($null -ne $img) {
+    $img.Save($env:TELEGGO_CLIP_IMAGE, [System.Drawing.Imaging.ImageFormat]::Png)
+    $img.Dispose()
+    Write-Output $env:TELEGGO_CLIP_IMAGE
+    exit 0
+  }
+} catch { }
+
+# Some screenshot tools put raw PNG bytes on the clipboard without a DIB.
+try {
+  $data = [System.Windows.Forms.Clipboard]::GetDataObject()
+  if ($null -ne $data -and $data.GetDataPresent('PNG')) {
+    $raw = $data.GetData('PNG')
+    if ($raw -is [byte[]]) {
+      [System.IO.File]::WriteAllBytes($env:TELEGGO_CLIP_IMAGE, $raw)
+      Write-Output $env:TELEGGO_CLIP_IMAGE
+      exit 0
+    }
+    if ($raw -is [System.IO.MemoryStream]) {
+      [System.IO.File]::WriteAllBytes($env:TELEGGO_CLIP_IMAGE, $raw.ToArray())
+      Write-Output $env:TELEGGO_CLIP_IMAGE
+      exit 0
+    }
+  }
+} catch { }
+
 exit 0
 `
 
-// ReadClipboardFiles returns absolute paths of files (or of an image saved
-// from the clipboard) currently copied in Explorer / another app. It returns
-// an error when the clipboard contains neither files nor an image.
-func (s *TeleggoService) ReadClipboardFiles() ([]string, error) {
-	imagePath := filepath.Join(s.ensureFilesDir(), fmt.Sprintf("clip_%d.png", time.Now().UnixNano()))
-
-	cmd := exec.Command("powershell", "-NoProfile", "-STA", "-Command", clipboardScript)
-	cmd.Env = append(os.Environ(), "TELEGGO_CLIP_IMAGE="+imagePath)
-	out, err := cmd.Output()
-	if err != nil {
-		return nil, err
-	}
-
+func clipboardPaths(out string, stat func(string) (os.FileInfo, error)) []string {
 	seen := make(map[string]struct{})
 	var paths []string
-	for _, line := range strings.Split(string(out), "\n") {
-		p := strings.TrimRight(line, "\r")
+	for _, line := range strings.Split(out, "\n") {
+		p := strings.TrimSpace(line)
 		if p == "" {
 			continue
 		}
@@ -382,28 +498,47 @@ func (s *TeleggoService) ReadClipboardFiles() ([]string, error) {
 		if _, ok := seen[abs]; ok {
 			continue
 		}
-		if _, statErr := os.Stat(abs); statErr != nil {
+		if _, statErr := stat(abs); statErr != nil {
 			continue
 		}
 		seen[abs] = struct{}{}
 		paths = append(paths, abs)
 	}
+	return paths
+}
+
+// ReadClipboardFiles returns absolute paths of files (or of an image saved
+// from the clipboard) currently copied in Explorer / another app. It returns
+// an error when the clipboard contains neither files nor an image.
+func (s *TeleggoService) ReadClipboardFiles() ([]string, error) {
+	imagePath := filepath.Join(s.ensureFilesDir(), fmt.Sprintf("clip_%d.png", time.Now().UnixNano()))
+
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass", "-Command", clipboardScript)
+	cmd.Env = append(os.Environ(), "TELEGGO_CLIP_IMAGE="+imagePath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("clipboard read failed: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+
+	paths := clipboardPaths(string(out), os.Stat)
 	if len(paths) == 0 {
 		return nil, fmt.Errorf("clipboard has no files")
 	}
 	return paths, nil
 }
 
-// SendPhoto sends a local image file to a chat (or forum topic) from Go.
-func (s *TeleggoService) SendPhoto(chatID int64, filePath string, caption string, topicID int32) error {
-	if s.client == nil {
-		return fmt.Errorf("tdlib client not started")
-	}
+func photoMessageContent(filePath, caption string) map[string]any {
 	content := map[string]any{
 		"@type": "inputMessagePhoto",
+		// TDLib 1.8.72 expects inputPhoto, not a bare inputFileLocal.
 		"photo": map[string]any{
-			"@type": "inputFileLocal",
-			"path":  filePath,
+			"@type":                  "inputPhoto",
+			"photo":                  map[string]any{"@type": "inputFileLocal", "path": filePath},
+			"thumbnail":              nil,
+			"video":                  nil,
+			"added_sticker_file_ids": []int32{},
+			"width":                  0,
+			"height":                 0,
 		},
 	}
 	if caption != "" {
@@ -412,10 +547,18 @@ func (s *TeleggoService) SendPhoto(chatID int64, filePath string, caption string
 			"text":  caption,
 		}
 	}
+	return content
+}
+
+// SendPhoto sends a local image file to a chat (or forum topic) from Go.
+func (s *TeleggoService) SendPhoto(chatID int64, filePath string, caption string, topicID int32) error {
+	if s.client == nil {
+		return fmt.Errorf("tdlib client not started")
+	}
 	req := map[string]any{
 		"@type":                 "sendMessage",
 		"chat_id":               chatID,
-		"input_message_content": content,
+		"input_message_content": photoMessageContent(filePath, caption),
 	}
 	if topicID > 0 {
 		req["topic_id"] = map[string]any{

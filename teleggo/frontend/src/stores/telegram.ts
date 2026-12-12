@@ -3,6 +3,22 @@ import { ref, computed } from 'vue'
 import { Events } from '@wailsio/runtime'
 import { TeleggoService } from '../../bindings/teleggo'
 import { tdlib } from '../tdlib/api'
+import {
+  documentMessageContent,
+  extractText,
+  formatUserStatus,
+  historyKey,
+  lastMessageInfo,
+  minithumbnailUrl,
+  parseReactions,
+  pickPhotoSize,
+  toTopicId,
+  type ReactionItem,
+} from '../utils/telegram'
+import { formatTextHtml, renderRichBlocks, richMessagePlainText } from '../utils/richtext'
+import { createMediaController } from './telegram/media'
+
+export type { ReactionItem } from '../utils/telegram'
 
 export interface ChatItem {
   id: number
@@ -16,17 +32,12 @@ export interface ChatItem {
   privateUserId?: number
   isArchived: boolean
   isForum: boolean
+  lastMessagePhotoUrl?: string
   canSendMessages: boolean
   isMuted: boolean
   lastReadOutboxMessageId: number
   photoFileId?: number
   avatarUrl?: string
-}
-
-export interface ReactionItem {
-  emoji: string
-  count: number
-  isChosen: boolean
 }
 
 export interface ForumTopicItem {
@@ -35,6 +46,7 @@ export interface ForumTopicItem {
   unreadCount: number
   isPinned: boolean
   lastMessage?: string
+  lastMessagePhotoUrl?: string
   order: string
   lastReadOutboxMessageId: number
 }
@@ -46,6 +58,7 @@ export interface MessageItem {
   isOutgoing: boolean
   senderName?: string
   text: string
+  html?: string
   date: number
   photoFileId?: number
   photoUrl?: string
@@ -66,7 +79,6 @@ export type AuthState =
 // Maximum number of decoded media data URLs kept in memory. Messages keep
 // their own photoUrl reference, so this bounds the number of full images that
 // can be loaded by scrolling through many chats.
-const MEDIA_CACHE_LIMIT = 250
 const PHOTO_MAX_SIDE = 800
 const HISTORY_PAGE = 80
 const HISTORY_MORE = 50
@@ -91,9 +103,8 @@ export const useTelegramStore = defineStore('telegram', () => {
   const searchQuery = ref('')
   const activeTab = ref<'all' | 'private' | 'archive'>('all')
 
-  const fileToChatIds = new Map<number, Set<number>>()
-  const fileToMessages = new Map<number, Map<string, { chatId: number; msgId: number }>>()
-  const mediaCache = new Map<number, string>()
+  const media = createMediaController(chats, messages)
+  const { cacheMedia, getCachedMedia, ensureMessagePhoto, ensureAvatar } = media
 
   // History loading state, per chat or per forum topic ("<chatId>:<topicId>").
   const loadingHistory = new Set<string>()
@@ -105,6 +116,8 @@ export const useTelegramStore = defineStore('telegram', () => {
   let eventsBound = false
   let errorTimer: ReturnType<typeof setTimeout> | undefined
   let authTransitionTimer: ReturnType<typeof setTimeout> | undefined
+  const fullRichRequested = new Set<string>()
+  let fullRichTarget: { chatId: number; messageId: number } | null = null
 
   const sortedChats = computed(() => {
     const q = searchQuery.value.trim().toLowerCase()
@@ -122,6 +135,10 @@ export const useTelegramStore = defineStore('telegram', () => {
         return b.order > a.order ? 1 : -1
       })
   })
+
+  const allChats = computed(() =>
+    Object.values(chats.value).sort((a, b) => (a.order === b.order ? 0 : b.order > a.order ? 1 : -1))
+  )
 
   const archivedChats = computed(() =>
     Object.values(chats.value)
@@ -311,6 +328,15 @@ export const useTelegramStore = defineStore('telegram', () => {
         break
       }
 
+      case 'updateMessageText': {
+        const msg = messages.value[u.chat_id]?.find((m) => m.id === u.message_id)
+        if (msg) {
+          msg.text = u.new_text?.text || ''
+          msg.html = formatTextHtml(msg.text, u.new_text?.entities)
+        }
+        break
+      }
+
       case 'updateMessageInteractionInfo': {
         const msg = messages.value[u.chat_id]?.find((m) => m.id === u.message_id)
         if (msg) {
@@ -343,7 +369,7 @@ export const useTelegramStore = defineStore('telegram', () => {
           isMuted: (c.notification_settings?.mute_for || 0) > 0,
           lastReadOutboxMessageId: c.last_read_outbox_message_id || 0,
           photoFileId: small?.id,
-          lastMessage: extractText(c.last_message?.content),
+          ...lastMessageInfo(c.last_message?.content),
         }
         if (small) {
           ensureAvatar(c.id, small)
@@ -386,26 +412,7 @@ export const useTelegramStore = defineStore('telegram', () => {
       }
 
       case 'updateFile': {
-        const f = u.file
-        if (f?.local?.is_downloading_completed && f.local.path) {
-          const ids = fileToChatIds.get(f.id)
-          const msgRefs = fileToMessages.get(f.id)
-          if ((ids && ids.size > 0) || (msgRefs && msgRefs.size > 0)) {
-            TeleggoService.ReadLocalFileDataURL(f.local.path).then((url) => {
-              if (!url) return
-              cacheMedia(f.id, url)
-              ids?.forEach((cid) => {
-                if (chats.value[cid]) {
-                  chats.value[cid].avatarUrl = url
-                }
-              })
-              msgRefs?.forEach(({ chatId, msgId }) => {
-                const msg = messages.value[chatId]?.find((m) => m.id === msgId)
-                if (msg) msg.photoUrl = url
-              })
-            })
-          }
-        }
+        media.handleFileUpdate(u.file)
         break
       }
 
@@ -434,7 +441,9 @@ export const useTelegramStore = defineStore('telegram', () => {
       case 'updateChatLastMessage': {
         const chat = chats.value[u.chat_id]
         if (chat) {
-          chat.lastMessage = extractText(u.last_message?.content)
+          const preview = lastMessageInfo(u.last_message?.content)
+          chat.lastMessage = preview.text
+          chat.lastMessagePhotoUrl = preview.photoUrl
           const mainPos = u.positions?.find((p: any) => p.list?.['@type'] === 'chatListMain')
           const archPos = u.positions?.find((p: any) => p.list?.['@type'] === 'chatListArchive')
           const pos = mainPos || archPos || u.positions?.[0]
@@ -451,6 +460,10 @@ export const useTelegramStore = defineStore('telegram', () => {
           users.value[usr.id] = [usr.first_name, usr.last_name].filter(Boolean).join(' ') || usr.username || 'User'
           if (usr.type?.['@type'] === 'userTypeBot') {
             botUserIds.value.add(usr.id)
+            // Chats may have arrived before the user type was known.
+            for (const chat of Object.values(chats.value)) {
+              if (chat.privateUserId === usr.id) chat.isBot = true
+            }
           }
           userStatuses.value[usr.id] = formatUserStatus(usr.status)
         }
@@ -472,7 +485,7 @@ export const useTelegramStore = defineStore('telegram', () => {
           name: t.info?.name || 'General',
           unreadCount: t.unread_count || 0,
           isPinned: !!t.is_pinned,
-          lastMessage: extractText(t.last_message?.content),
+          ...lastMessageInfo(t.last_message?.content),
           order: String(t.order ?? 0),
           lastReadOutboxMessageId: t.last_read_outbox_message_id || 0,
         }))
@@ -501,6 +514,18 @@ export const useTelegramStore = defineStore('telegram', () => {
         if (!m.is_outgoing && isMessageInActiveView(item)) {
           tdlib.viewMessages({ chat_id: m.chat_id, message_ids: [m.id], force_read: true })
         }
+        break
+      }
+
+      case 'richMessage': {
+        const target = fullRichTarget
+        if (!target) break
+        const msg = messages.value[target.chatId]?.find((m) => m.id === target.messageId)
+        if (msg) {
+          msg.text = richMessagePlainText(u)
+          msg.html = renderRichBlocks(u.blocks)
+        }
+        fullRichTarget = null
         break
       }
 
@@ -538,77 +563,33 @@ export const useTelegramStore = defineStore('telegram', () => {
     }
   }
 
-  function cacheMedia(fileId: number, url: string) {
-    if (mediaCache.has(fileId)) mediaCache.delete(fileId)
-    mediaCache.set(fileId, url)
-    while (mediaCache.size > MEDIA_CACHE_LIMIT) {
-      const oldest = mediaCache.keys().next().value
-      if (oldest === undefined) break
-      mediaCache.delete(oldest)
-    }
-  }
-
-  function getCachedMedia(fileId: number): string | undefined {
-    const url = mediaCache.get(fileId)
-    if (url) {
-      // refresh LRU position
-      mediaCache.delete(fileId)
-      mediaCache.set(fileId, url)
-    }
-    return url
-  }
-
-  function minithumbnailUrl(photo: any): string | undefined {
-    const data = photo?.minithumbnail?.data
-    if (!data) return undefined
-    return `data:image/jpeg;base64,${data}`
-  }
-
-  // Pick a reasonably sized photo instead of the original full-resolution one.
-  function pickPhotoSize(photo: any): any {
-    const sizes = (photo?.sizes as any[] | undefined) ?? []
-    if (sizes.length === 0) return undefined
-    let best = sizes[0]
-    for (const size of sizes) {
-      if (Math.max(size.width || 0, size.height || 0) <= PHOTO_MAX_SIDE) {
-        best = size
-      } else {
-        break
-      }
-    }
-    return best.photo
-  }
-
-  function parseReactions(raw: any[] | undefined): ReactionItem[] | undefined {
-    if (!Array.isArray(raw) || raw.length === 0) return undefined
-    return raw
-      .filter((r) => r.type?.['@type'] === 'reactionTypeEmoji')
-      .map((r) => ({
-        emoji: r.type.emoji,
-        count: r.total_count || 1,
-        isChosen: !!r.is_chosen,
-      }))
-  }
-
-  function toTopicId(topic: any): number | undefined {
-    if (!topic) return undefined
-    if (topic['@type'] === 'messageTopicForum') return topic.forum_topic_id || undefined
-    if (topic['@type'] === 'messageTopicThread') return topic.message_thread_id || undefined
-    return undefined
-  }
-
   function mapMessage(m: any): MessageItem {
     let photoFileId: number | undefined
     let photoUrl: string | undefined
+    let html: string | undefined
     let text = extractText(m.content)
     if (m.content?.['@type'] === 'messagePhoto') {
       text = m.content.caption?.text || ''
+      html = formatTextHtml(text, m.content.caption?.entities)
       const photo = m.content.photo
-      const file = pickPhotoSize(photo)
+      const file = pickPhotoSize(photo, PHOTO_MAX_SIDE)
       if (file?.id) {
         photoFileId = file.id
         photoUrl = getCachedMedia(file.id) || minithumbnailUrl(photo)
         ensureMessagePhoto(m.chat_id, m.id, file)
+      }
+    } else if (m.content?.['@type'] === 'messageText') {
+      text = m.content.text?.text || ''
+      html = formatTextHtml(text, m.content.text?.entities)
+    } else if (m.content?.['@type'] === 'messageRichMessage') {
+      const rich = m.content.message || {}
+      text = richMessagePlainText(rich)
+      html = renderRichBlocks(rich.blocks)
+      const key = `${m.chat_id}:${m.id}`
+      if (rich.is_full === false && !fullRichRequested.has(key)) {
+        fullRichRequested.add(key)
+        fullRichTarget = { chatId: m.chat_id, messageId: m.id }
+        void tdlib.getFullRichMessage({ chat_id: m.chat_id, message_id: m.id })
       }
     }
     return {
@@ -618,91 +599,12 @@ export const useTelegramStore = defineStore('telegram', () => {
       isOutgoing: !!m.is_outgoing,
       senderName: resolveSender(m.sender_id),
       text,
+      html,
       date: m.date,
       photoFileId,
       photoUrl,
       replyToMessageId: m.reply_to?.message_id,
       reactions: parseReactions(m.interaction_info?.reactions?.reactions),
-    }
-  }
-
-  function ensureMessagePhoto(chatId: number, msgId: number, file: any) {
-    if (!file?.id) return
-    const cached = getCachedMedia(file.id)
-    if (cached) {
-      const msg = messages.value[chatId]?.find((m) => m.id === msgId)
-      if (msg) msg.photoUrl = cached
-      return
-    }
-    let refs = fileToMessages.get(file.id)
-    if (!refs) {
-      refs = new Map()
-      fileToMessages.set(file.id, refs)
-    }
-    const refKey = `${chatId}:${msgId}`
-    const alreadyTracked = refs.has(refKey)
-    refs.set(refKey, { chatId, msgId })
-    if (file.local?.is_downloading_completed && file.local.path) {
-      TeleggoService.ReadLocalFileDataURL(file.local.path).then((url) => {
-        if (url) {
-          cacheMedia(file.id, url)
-          const msg = messages.value[chatId]?.find((m) => m.id === msgId)
-          if (msg) msg.photoUrl = url
-        }
-      })
-    } else if (!alreadyTracked) {
-      tdlib.downloadFile({ file_id: file.id, priority: 16, offset: 0, limit: 0, synchronous: false })
-    }
-  }
-
-  function ensureAvatar(chatId: number, file: any) {
-    if (!file?.id) return
-    const cached = getCachedMedia(file.id)
-    if (cached) {
-      if (chats.value[chatId]) {
-        chats.value[chatId].avatarUrl = cached
-      }
-      return
-    }
-    let ids = fileToChatIds.get(file.id)
-    if (!ids) {
-      ids = new Set()
-      fileToChatIds.set(file.id, ids)
-    }
-    const alreadyTracked = ids.size > 0
-    ids.add(chatId)
-    if (file.local?.is_downloading_completed && file.local.path) {
-      TeleggoService.ReadLocalFileDataURL(file.local.path).then((url) => {
-        if (url) {
-          cacheMedia(file.id, url)
-          if (chats.value[chatId]) {
-            chats.value[chatId].avatarUrl = url
-          }
-        }
-      })
-    } else if (!alreadyTracked) {
-      tdlib.downloadFile({ file_id: file.id, priority: 32, offset: 0, limit: 0, synchronous: false })
-    }
-  }
-
-  function formatUserStatus(status: any): string {
-    if (!status) return ''
-    switch (status['@type']) {
-      case 'userStatusOnline':
-        return 'в сети'
-      case 'userStatusRecently':
-        return 'был(а) недавно'
-      case 'userStatusLastWeek':
-        return 'был(а) на этой неделе'
-      case 'userStatusLastMonth':
-        return 'был(а) в этом месяце'
-      case 'userStatusOffline': {
-        if (!status.was_online) return 'был(а) недавно'
-        const d = new Date(status.was_online * 1000)
-        return `был(а) в ${d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}`
-      }
-      default:
-        return ''
     }
   }
 
@@ -715,18 +617,6 @@ export const useTelegramStore = defineStore('telegram', () => {
       return chats.value[sender.chat_id]?.title || ''
     }
     return ''
-  }
-
-  function extractText(content: any): string {
-    if (!content) return ''
-    if (content['@type'] === 'messageText') {
-      return content.text?.text || ''
-    }
-    return `[${content['@type']?.replace('message', '') || 'Media'}]`
-  }
-
-  function historyKey(chatId: number, topicId: number | null): string {
-    return topicId ? `${chatId}:${topicId}` : String(chatId)
   }
 
   function requestHistory(chatId: number, topicId: number | null, fromMessageId: number, limit: number) {
@@ -760,6 +650,12 @@ export const useTelegramStore = defineStore('telegram', () => {
         historyRequestLimit.delete(key)
       }
     }, 10000)
+  }
+
+  function showPhoneAuth() {
+    clearAuthTransition()
+    authError.value = ''
+    authState.value = 'wait_phone'
   }
 
   async function requestQrAuth() {
@@ -851,6 +747,37 @@ export const useTelegramStore = defineStore('telegram', () => {
     }
   }
 
+  async function editMessage(messageId: number, text: string) {
+    if (!activeChatId.value || !text.trim()) return
+    try {
+      await tdlib.editMessageText({
+        chat_id: activeChatId.value,
+        message_id: messageId,
+        input_message_content: {
+          '@type': 'inputMessageText',
+          text: { '@type': 'formattedText', text },
+        },
+      })
+    } catch (e) {
+      notifyError(errorMessage(e))
+    }
+  }
+
+  async function forwardMessage(fromChatId: number, messageId: number, toChatId: number) {
+    try {
+      await tdlib.forwardMessages({
+        chat_id: toChatId,
+        from_chat_id: fromChatId,
+        message_ids: [messageId],
+        options: {},
+        send_copy: false,
+        remove_caption: false,
+      })
+    } catch (e) {
+      notifyError(errorMessage(e))
+    }
+  }
+
   async function sendPhoto(filePath: string, caption = '') {
     if (!activeChatId.value || !filePath?.trim()) return
     try {
@@ -869,11 +796,7 @@ export const useTelegramStore = defineStore('telegram', () => {
         ...(topicId
           ? { topic_id: { '@type': 'messageTopicForum', forum_topic_id: topicId } }
           : {}),
-        input_message_content: {
-          '@type': 'inputMessageDocument',
-          document: { '@type': 'inputFileLocal', path: filePath.trim() },
-          caption: caption ? { '@type': 'formattedText', text: caption } : undefined,
-        },
+        input_message_content: documentMessageContent(filePath.trim(), caption),
       })
     } catch (e) {
       notifyError(errorMessage(e))
@@ -978,7 +901,7 @@ export const useTelegramStore = defineStore('telegram', () => {
       activeTopicId.value = null
       authState.value = 'wait_phone'
       initialized = false
-      mediaCache.clear()
+      media.clear()
     }
   }
 
@@ -990,6 +913,7 @@ export const useTelegramStore = defineStore('telegram', () => {
     searchQuery,
     activeTab,
     sortedChats,
+    allChats,
     archivedChats,
     archivedUnread,
     archivedPreview,
@@ -1007,12 +931,15 @@ export const useTelegramStore = defineStore('telegram', () => {
     init,
     selectChat,
     selectTopic,
+    showPhoneAuth,
     requestQrAuth,
     refreshQr,
     submitPhone,
     submitCode,
     submitPassword,
     sendMessage,
+    editMessage,
+    forwardMessage,
     sendPhoto,
     sendDocument,
     toggleReaction,

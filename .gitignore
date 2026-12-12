@@ -14,3 +14,6 @@ teleggo/bin/
 teleggo/release/
 teleggo/frontend/dist/
 teleggo/frontend/node_modules/
+
+# Workspace memory
+.workbuddy-ai/

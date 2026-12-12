@@ -18,8 +18,9 @@ func main() {
 	teleggo := NewTeleggoService()
 
 	app := application.New(application.Options{
-		Name:        "TelegGo",
+		Name:        appName,
 		Description: "iOS-style Telegram Desktop Client",
+		OnShutdown:  teleggo.Shutdown,
 		Services: []application.Service{
 			application.NewService(teleggo),
 		},
