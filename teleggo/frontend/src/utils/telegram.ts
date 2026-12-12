@@ -25,10 +25,13 @@ export function lastMessageInfo(content: any): { text: string; photoUrl?: string
   if (content?.['@type'] === 'messageRichMessage') {
     return { text: richMessagePlainText(content.message) }
   }
-  if (content?.['@type'] === 'messagePhoto') {
+  if (content?.['@type'] === 'messageVideoNote') {
+    return { text: '', photoUrl: minithumbnailUrl(content.video_note) }
+  }
+  if (content?.['@type'] === 'messagePhoto' || content?.['@type'] === 'messageVideo') {
     return {
       text: content.caption?.text || '',
-      photoUrl: minithumbnailUrl(content.photo),
+      photoUrl: minithumbnailUrl(content.photo ?? content.video),
     }
   }
   return { text: extractText(content) }

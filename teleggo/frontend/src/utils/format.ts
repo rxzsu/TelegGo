@@ -9,6 +9,21 @@ export function formatTime(unix: number): string {
   return new Date(unix * 1000).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })
 }
 
+export function formatFeedDate(unix: number): string {
+  if (!unix) return ''
+  const d = new Date(unix * 1000)
+  const time = d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })
+  const today = new Date()
+  if (d.toDateString() === today.toDateString()) return `Сегодня, ${time}`
+  return `${d.toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' })}, ${time}`
+}
+
+export function formatCount(value: number): string {
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1).replace('.0', '')}M`
+  if (value >= 1_000) return `${(value / 1_000).toFixed(1).replace('.0', '')}K`
+  return String(value)
+}
+
 export function formatDateLabel(unix: number): string {
   if (!unix) return ''
   const d = new Date(unix * 1000)

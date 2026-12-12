@@ -4,6 +4,7 @@ import { useTelegramStore, type MessageItem } from '../stores/telegram'
 import { TeleggoService } from '../../bindings/teleggo'
 import { formatDateLabel, getInitials } from '../utils/format'
 import MessageBubble from './MessageBubble.vue'
+import ChannelPost from './ChannelPost.vue'
 import ImagePreview from './ImagePreview.vue'
 
 const tg = useTelegramStore()
@@ -22,7 +23,9 @@ const messagesRef = ref<HTMLElement | null>(null)
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const messageInputRef = ref<HTMLInputElement | null>(null)
 const showScrollDown = ref(false)
+const stickToBottom = ref(true)
 const isDragging = ref(false)
+const pinnedFlash = ref(false)
 const editingMessage = ref<MessageItem | null>(null)
 const forwardingMessage = ref<MessageItem | null>(null)
 const forwardTarget = ref<number | null>(null)
@@ -35,6 +38,7 @@ const scrollToBottom = (smooth = true) => {
     if (!el) return
     el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' })
     showScrollDown.value = false
+    stickToBottom.value = true
   })
 }
 
@@ -43,6 +47,7 @@ const onMessagesScroll = () => {
   if (!el) return
   const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
   showScrollDown.value = distFromBottom > 180
+  stickToBottom.value = distFromBottom < 80
   if (el.scrollTop < 40 && tg.activeChatId) {
     tg.loadMoreHistory(tg.activeChatId)
   }
@@ -50,6 +55,21 @@ const onMessagesScroll = () => {
 
 const onPreview = (url: string) => {
   previewImageUrl.value = url
+}
+
+const jumpToPinned = () => {
+  const chatId = tg.activeChatId
+  if (!chatId) return
+  const pinned = tg.pinnedMessages[chatId]
+  if (!pinned) return
+  const el = messagesRef.value?.querySelector<HTMLElement>(`[data-message-id="${pinned.id}"]`)
+  if (!el) {
+    tg.notifyError('Закреплённое сообщение не загружено в историю')
+    return
+  }
+  el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  pinnedFlash.value = true
+  setTimeout(() => { pinnedFlash.value = false }, 1200)
 }
 
 const onReply = (chatId: number, messageId: number) => {
@@ -93,14 +113,18 @@ watch(
     editingMessage.value = null
     forwardingMessage.value = null
     messageInput.value = ''
+    stickToBottom.value = true
+    showScrollDown.value = false
     scrollToBottom(false)
+    // History and image thumbnails arrive after the first paint.
+    setTimeout(() => scrollToBottom(false), 150)
   }
 )
 
 watch(
   () => tg.activeMessages.length,
   () => {
-    if (!showScrollDown.value) scrollToBottom(true)
+    if (stickToBottom.value) scrollToBottom(false)
   }
 )
 
@@ -310,7 +334,7 @@ const shouldShowDate = (idx: number) => {
 
 <template>
   <section
-    class="relative flex flex-1 flex-col bg-[#09090b] bg-[radial-gradient(ellipse_at_top_right,_rgba(10,132,255,0.04),_transparent_50%)]"
+    class="relative flex flex-1 flex-col bg-[#09090b]"
     @dragover="onDragOver"
     @dragleave="onDragLeave"
     @drop.prevent="onDrop"
@@ -332,8 +356,8 @@ const shouldShowDate = (idx: number) => {
     </div>
 
     <template v-else>
-      <div class="chat-header-vibrancy pointer-events-none absolute inset-x-0 top-0 z-10 flex items-center justify-center px-4 pb-4 pt-3">
-        <div class="pointer-events-auto flex items-center gap-3 rounded-2xl border border-white/15 bg-[#1c1c20]/50 px-4 py-2 shadow-2xl backdrop-blur-[8px]">
+      <div class="pointer-events-none absolute inset-x-0 top-0 z-10 flex items-center justify-center px-4 pb-4 pt-3">
+        <div class="pointer-events-auto flex items-center gap-3 rounded-2xl border border-white/15 bg-[#1c1c20]/90 px-4 py-2 shadow-2xl">
           <img
             v-if="tg.activeChat?.avatarUrl"
             :src="tg.activeChat.avatarUrl"
@@ -369,17 +393,59 @@ const shouldShowDate = (idx: number) => {
       </div>
 
       <div
+        v-if="tg.activeChatId && tg.pinnedMessages[tg.activeChatId]"
+        class="absolute inset-x-3 top-16 z-10 flex items-center gap-2 rounded-xl border border-white/12 bg-[#1c1c20] px-3 py-2 shadow-xl"
+      >
+        <svg class="h-4 w-4 shrink-0 text-white/60" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M12 17v5" stroke-linecap="round" />
+          <path d="M9 3h6l-1 6 3 3v2H7v-2l3-3-1-6z" stroke-linejoin="round" />
+        </svg>
+        <button type="button" class="min-w-0 flex-1 text-left" @click="jumpToPinned">
+          <div class="text-[10px] uppercase tracking-wide text-white/45">Закреплённое</div>
+          <div class="truncate text-[12px] text-white/85">
+            {{ tg.pinnedMessages[tg.activeChatId]?.text || (tg.pinnedMessages[tg.activeChatId]?.isVideoNote ? 'Видеосообщение' : tg.pinnedMessages[tg.activeChatId]?.isVideo ? 'Видео' : tg.pinnedMessages[tg.activeChatId]?.photoUrl ? 'Фото' : 'Сообщение') }}
+          </div>
+        </button>
+        <button
+          type="button"
+          class="shrink-0 text-white/50 transition hover:text-white"
+          title="Открепить"
+          @click="tg.togglePin(tg.activeChatId!, tg.pinnedMessages[tg.activeChatId]!.id, false)"
+        >
+          ✕
+        </button>
+      </div>
+
+      <div
         ref="messagesRef"
         @scroll="onMessagesScroll"
-        class="flex flex-1 flex-col gap-1.5 overflow-y-auto px-5 pb-20 pt-20"
+        class="flex flex-1 flex-col gap-1.5 overflow-y-auto px-5 pb-20"
+        :class="tg.activeChatId && tg.pinnedMessages[tg.activeChatId] ? 'pt-32' : 'pt-20'"
       >
         <div class="mt-auto" />
         <template v-for="(msg, idx) in tg.activeMessages" :key="msg.id">
           <div v-if="shouldShowDate(idx)" class="my-2 self-center rounded-full bg-white/[0.06] px-3 py-1 text-[11px] text-white/60">
             {{ formatDateLabel(msg.date) }}
           </div>
-          <MessageBubble
+          <ChannelPost
+            v-if="tg.activeChat?.isChannel"
             :msg="msg"
+            :data-message-id="msg.id"
+            :class="pinnedFlash && tg.pinnedMessages[tg.activeChatId || 0]?.id === msg.id ? 'ring-2 ring-[#0a84ff]/60 rounded-2xl' : ''"
+            :is-read="tg.isMessageRead(msg.id)"
+            @preview="onPreview"
+            @reply="onReply(msg.chatId, msg.id)"
+            @remove="tg.deleteMessage(msg.chatId, msg.id)"
+            @react="onReact(msg, $event)"
+            @edit="onEdit(msg)"
+            @forward="onForward(msg)"
+            @pin="tg.togglePin(msg.chatId, msg.id, !msg.isPinned)"
+          />
+          <MessageBubble
+            v-else
+            :msg="msg"
+            :data-message-id="msg.id"
+            :class="pinnedFlash && tg.pinnedMessages[tg.activeChatId || 0]?.id === msg.id ? 'ring-2 ring-[#0a84ff]/60 rounded-2xl' : ''"
             :show-sender="!msg.isOutgoing && !tg.activeChat?.isPrivate"
             :is-read="tg.isMessageRead(msg.id)"
             @preview="onPreview"
@@ -388,6 +454,7 @@ const shouldShowDate = (idx: number) => {
             @react="onReact(msg, $event)"
             @edit="onEdit(msg)"
             @forward="onForward(msg)"
+            @pin="tg.togglePin(msg.chatId, msg.id, !msg.isPinned)"
           />
         </template>
       </div>
@@ -413,7 +480,7 @@ const shouldShowDate = (idx: number) => {
         </button>
       </div>
 
-      <form v-else @submit.prevent="handleSend" class="chat-input-vibrancy pointer-events-none absolute bottom-0 left-0 right-0 z-10 px-4 pb-3.5 pt-2">
+      <form v-else @submit.prevent="handleSend" class="pointer-events-none absolute bottom-0 left-0 right-0 z-10 px-4 pb-3.5 pt-2">
         <div
           v-if="editingMessage"
           class="pointer-events-auto mb-2 flex items-center justify-between rounded-2xl border-l-2 border-[#30d158] bg-[#1c1c20]/45 px-3.5 py-2 text-xs backdrop-blur-md"

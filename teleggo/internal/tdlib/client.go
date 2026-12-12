@@ -5,8 +5,8 @@ package tdlib
 // task fetch:tdlib) and points at the prebuilt TDLib version selected for the
 // project. Keeping the path version-independent avoids editing this file on
 // every TDLib bump.
-#cgo CFLAGS: -I${SRCDIR}/../../../third_party/tdlib/current/include
-#cgo LDFLAGS: -L${SRCDIR}/../../../third_party/tdlib/current/lib -ltdjson
+#cgo CFLAGS: -I${SRCDIR}/../../third_party/tdlib/current/include
+#cgo LDFLAGS: -L${SRCDIR}/../../third_party/tdlib/current/lib -ltdjson
 #include <stdlib.h>
 #include "td/telegram/td_json_client.h"
 */

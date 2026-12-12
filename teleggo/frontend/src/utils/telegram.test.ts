@@ -83,6 +83,21 @@ test('lastMessageInfo uses a thumbnail instead of the [Photo] label', () => {
   expect(photo.text).toBe('подпись')
   expect(photo.photoUrl).toBe('data:image/jpeg;base64,AAA=')
 
+  const video = lastMessageInfo({
+    '@type': 'messageVideo',
+    caption: { text: 'ролик' },
+    video: { minithumbnail: { data: 'BBB=' } },
+  })
+  expect(video.text).toBe('ролик')
+  expect(video.photoUrl).toBe('data:image/jpeg;base64,BBB=')
+
+  const note = lastMessageInfo({
+    '@type': 'messageVideoNote',
+    video_note: { minithumbnail: { data: 'CCC=' } },
+  })
+  expect(note.text).toBe('')
+  expect(note.photoUrl).toBe('data:image/jpeg;base64,CCC=')
+
   expect(lastMessageInfo({ '@type': 'messagePhoto', photo: {} }).text).toBe('')
   expect(lastMessageInfo({ '@type': 'messageText', text: { text: 'привет' } })).toEqual({ text: 'привет' })
 })

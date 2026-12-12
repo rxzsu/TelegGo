@@ -32,6 +32,7 @@ export interface ChatItem {
   privateUserId?: number
   isArchived: boolean
   isForum: boolean
+  isChannel: boolean
   lastMessagePhotoUrl?: string
   canSendMessages: boolean
   isMuted: boolean
@@ -62,7 +63,12 @@ export interface MessageItem {
   date: number
   photoFileId?: number
   photoUrl?: string
+  isVideo?: boolean
+  isVideoNote?: boolean
+  commentCount?: number
+  viewCount?: number
   replyToMessageId?: number
+  isPinned?: boolean
   reactions?: ReactionItem[]
 }
 
@@ -98,6 +104,7 @@ export const useTelegramStore = defineStore('telegram', () => {
   const typingChats = ref<Record<number, string>>({})
   const botUserIds = ref<Set<number>>(new Set())
   const messages = ref<Record<number, MessageItem[]>>({})
+  const pinnedMessages = ref<Record<number, MessageItem | null>>({})
   const me = ref<{ id: number; name: string; username?: string; phone?: string } | null>(null)
   const replyingTo = ref<MessageItem | null>(null)
   const searchQuery = ref('')
@@ -118,6 +125,8 @@ export const useTelegramStore = defineStore('telegram', () => {
   let authTransitionTimer: ReturnType<typeof setTimeout> | undefined
   const fullRichRequested = new Set<string>()
   let fullRichTarget: { chatId: number; messageId: number } | null = null
+  let channelCheckChat: number | null = null
+  let meRequested = false
 
   const sortedChats = computed(() => {
     const q = searchQuery.value.trim().toLowerCase()
@@ -196,8 +205,8 @@ export const useTelegramStore = defineStore('telegram', () => {
       try {
         const update = JSON.parse(ev.data)
         handleUpdate(update)
-      } catch {
-        // ignore malformed json
+      } catch (e) {
+        console.error('[tdlib:update]', e, ev.data)
       }
     })
   }
@@ -235,6 +244,7 @@ export const useTelegramStore = defineStore('telegram', () => {
   }
 
   function loadInitialChats() {
+    meRequested = true
     tdlib.getMe()
     tdlib.loadChats({ chat_list: { '@type': 'chatListMain' }, limit: 50 })
     tdlib.loadChats({ chat_list: { '@type': 'chatListArchive' }, limit: 20 })
@@ -290,6 +300,12 @@ export const useTelegramStore = defineStore('telegram', () => {
 
       case 'error': {
         console.error('[TDLib error]', u)
+        if (channelCheckChat !== null) {
+          // Auxiliary rights check (e.g. "Member list is inaccessible") must
+          // never surface as a toast or block the composer.
+          channelCheckChat = null
+          break
+        }
         const msg = `${u.code || ''} ${u.message || 'Ошибка TDLib'}`.trim()
         if (authState.value === 'ready') {
           notifyError(msg)
@@ -328,6 +344,30 @@ export const useTelegramStore = defineStore('telegram', () => {
         break
       }
 
+      case 'chatMember': {
+        const chatId = channelCheckChat
+        if (chatId === null) break
+        channelCheckChat = null
+        const status = u.status?.['@type']
+        const canPost =
+          status === 'chatMemberStatusCreator' ||
+          (status === 'chatMemberStatusAdministrator' && !!u.status?.rights?.can_post_messages)
+        const chat = chats.value[chatId]
+        if (chat) chat.canSendMessages = canPost
+        break
+      }
+
+      case 'updateMessageIsPinned': {
+        const msg = messages.value[u.chat_id]?.find((m) => m.id === u.message_id)
+        if (msg) msg.isPinned = !!u.is_pinned
+        if (u.is_pinned && msg) {
+          pinnedMessages.value[u.chat_id] = msg
+        } else if (pinnedMessages.value[u.chat_id]?.id === u.message_id) {
+          pinnedMessages.value[u.chat_id] = null
+        }
+        break
+      }
+
       case 'updateMessageText': {
         const msg = messages.value[u.chat_id]?.find((m) => m.id === u.message_id)
         if (msg) {
@@ -353,6 +393,7 @@ export const useTelegramStore = defineStore('telegram', () => {
         const pos = mainPos || archPos || c.positions?.[0]
         const small = c.photo?.small
         const isPrivate = c.type?.['@type'] === 'chatTypePrivate'
+        const isChannel = c.type?.['@type'] === 'chatTypeSupergroup' && !!c.type.is_channel
         const privateUserId = isPrivate ? c.type?.user_id : undefined
         chats.value[c.id] = {
           id: c.id,
@@ -365,6 +406,7 @@ export const useTelegramStore = defineStore('telegram', () => {
           privateUserId,
           isArchived: !mainPos && !!archPos,
           isForum: !!c.view_as_topics,
+          isChannel,
           canSendMessages: c.permissions?.can_send_basic_messages !== false,
           isMuted: (c.notification_settings?.mute_for || 0) > 0,
           lastReadOutboxMessageId: c.last_read_outbox_message_id || 0,
@@ -422,18 +464,22 @@ export const useTelegramStore = defineStore('telegram', () => {
         if (list && Array.isArray(u.message_ids)) {
           const del = new Set<number>(u.message_ids)
           messages.value[u.chat_id] = list.filter((m) => !del.has(m.id))
+          if (del.has(pinnedMessages.value[u.chat_id]?.id ?? -1)) {
+            pinnedMessages.value[u.chat_id] = null
+          }
         }
         break
       }
 
       case 'user': {
-        if (u.id && !me.value) {
+        if (u.id && (!me.value || meRequested)) {
           me.value = {
             id: u.id,
             name: [u.first_name, u.last_name].filter(Boolean).join(' ') || 'User',
             username: u.usernames?.active_usernames?.[0] || u.username,
             phone: u.phone_number ? `+${u.phone_number}` : undefined,
           }
+          meRequested = false
         }
         break
       }
@@ -505,12 +551,19 @@ export const useTelegramStore = defineStore('telegram', () => {
       case 'updateNewMessage': {
         const m = u.message
         if (!m) return
-        const item = mapMessage(m)
+        let item: MessageItem
+        try {
+          item = mapMessage(m)
+        } catch (e) {
+          console.error('[mapMessage]', e, m)
+          return
+        }
         const list = messages.value[m.chat_id] ?? []
         if (!list.some((x) => x.id === m.id)) {
           list.push(item)
           messages.value[m.chat_id] = list
         }
+        if (item.isPinned) pinnedMessages.value[m.chat_id] = item
         if (!m.is_outgoing && isMessageInActiveView(item)) {
           tdlib.viewMessages({ chat_id: m.chat_id, message_ids: [m.id], force_read: true })
         }
@@ -533,7 +586,17 @@ export const useTelegramStore = defineStore('telegram', () => {
         const arr = u.messages as any[] | undefined
         if (!arr || arr.length === 0) return
         const chatId = arr[0].chat_id
-        const mapped = arr.map((m) => mapMessage(m))
+        const mapped = arr
+          .map((m) => {
+            try {
+              return mapMessage(m)
+            } catch (e) {
+              console.error('[mapMessage]', e, m)
+              return null
+            }
+          })
+          .filter((m): m is MessageItem => m !== null)
+        if (mapped.length === 0) return
         const topicId = mapped[0].topicId ?? null
         const key = historyKey(chatId, topicId)
         const requested = historyRequestLimit.get(key)
@@ -549,6 +612,7 @@ export const useTelegramStore = defineStore('telegram', () => {
           .filter((m) => !seen.has(m.id))
           .reverse()
         messages.value[chatId] = [...incoming, ...existing]
+        pinnedMessages.value[chatId] = messages.value[chatId].find((m) => m.isPinned) ?? null
 
         const visible = mapped.filter((m) => isMessageInActiveView(m))
         if (visible.length > 0) {
@@ -567,6 +631,8 @@ export const useTelegramStore = defineStore('telegram', () => {
     let photoFileId: number | undefined
     let photoUrl: string | undefined
     let html: string | undefined
+    let isVideo = false
+    let isVideoNote = false
     let text = extractText(m.content)
     if (m.content?.['@type'] === 'messagePhoto') {
       text = m.content.caption?.text || ''
@@ -577,6 +643,30 @@ export const useTelegramStore = defineStore('telegram', () => {
         photoFileId = file.id
         photoUrl = getCachedMedia(file.id) || minithumbnailUrl(photo)
         ensureMessagePhoto(m.chat_id, m.id, file)
+      }
+    } else if (m.content?.['@type'] === 'messageVideo') {
+      isVideo = true
+      text = m.content.caption?.text || ''
+      html = formatTextHtml(text, m.content.caption?.entities)
+      const video = m.content.video
+      const file = video?.thumbnail?.file
+      if (file?.id) {
+        photoUrl = getCachedMedia(file.id) || minithumbnailUrl(video)
+        ensureMessagePhoto(m.chat_id, m.id, file)
+      } else {
+        photoUrl = minithumbnailUrl(video)
+      }
+    } else if (m.content?.['@type'] === 'messageVideoNote') {
+      isVideo = true
+      isVideoNote = true
+      text = ''
+      const note = m.content.video_note
+      const file = note?.thumbnail?.file
+      if (file?.id) {
+        photoUrl = getCachedMedia(file.id) || minithumbnailUrl(note)
+        ensureMessagePhoto(m.chat_id, m.id, file)
+      } else {
+        photoUrl = minithumbnailUrl(note)
       }
     } else if (m.content?.['@type'] === 'messageText') {
       text = m.content.text?.text || ''
@@ -603,7 +693,12 @@ export const useTelegramStore = defineStore('telegram', () => {
       date: m.date,
       photoFileId,
       photoUrl,
+      isVideo,
+      isVideoNote,
+      commentCount: m.interaction_info?.reply_info?.reply_count || undefined,
+      viewCount: m.interaction_info?.view_count || undefined,
       replyToMessageId: m.reply_to?.message_id,
+      isPinned: !!m.is_pinned,
       reactions: parseReactions(m.interaction_info?.reactions?.reactions),
     }
   }
@@ -685,6 +780,19 @@ export const useTelegramStore = defineStore('telegram', () => {
     await tdlib.checkAuthenticationPassword({ password })
   }
 
+  function refreshChannelRights(chatId: number) {
+    const userId = me.value?.id
+    if (!userId) return
+    channelCheckChat = chatId
+    void tdlib.getChatMember({
+      chat_id: chatId,
+      member_id: { '@type': 'messageSenderUser', user_id: userId },
+    })
+    setTimeout(() => {
+      if (channelCheckChat === chatId) channelCheckChat = null
+    }, 10000)
+  }
+
   async function selectChat(chatId: number) {
     const chat = chats.value[chatId]
     if (chat?.isForum) {
@@ -710,6 +818,7 @@ export const useTelegramStore = defineStore('telegram', () => {
       chat.unreadCount = 0
     }
     await tdlib.openChat({ chat_id: chatId })
+    if (chat?.isChannel) refreshChannelRights(chatId)
     requestHistory(chatId, null, 0, HISTORY_PAGE)
   }
 
@@ -851,6 +960,23 @@ export const useTelegramStore = defineStore('telegram', () => {
     requestHistory(chatId, topicId, visible[0].id, HISTORY_MORE)
   }
 
+  async function togglePin(chatId: number, messageId: number, shouldPin: boolean) {
+    try {
+      if (shouldPin) {
+        await tdlib.pinChatMessage({
+          chat_id: chatId,
+          message_id: messageId,
+          disable_notification: true,
+          only_for_self: false,
+        })
+      } else {
+        await tdlib.unpinChatMessage({ chat_id: chatId, message_id: messageId })
+      }
+    } catch (e) {
+      notifyError(errorMessage(e))
+    }
+  }
+
   async function toggleMute(chatId: number) {
     const chat = chats.value[chatId]
     if (!chat) return
@@ -895,6 +1021,7 @@ export const useTelegramStore = defineStore('telegram', () => {
     } finally {
       chats.value = {}
       messages.value = {}
+      pinnedMessages.value = {}
       topics.value = {}
       activeChatId.value = null
       activeForumChatId.value = null
@@ -922,6 +1049,7 @@ export const useTelegramStore = defineStore('telegram', () => {
     activeForumChatId,
     activeTopicId,
     topics,
+    pinnedMessages,
     activeChat,
     activeMessages,
     userStatuses,
@@ -943,6 +1071,7 @@ export const useTelegramStore = defineStore('telegram', () => {
     sendPhoto,
     sendDocument,
     toggleReaction,
+    togglePin,
     toggleMute,
     loadMoreHistory,
     deleteMessage,
