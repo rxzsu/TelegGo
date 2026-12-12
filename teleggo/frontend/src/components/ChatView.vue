@@ -53,6 +53,19 @@ const onMessagesScroll = () => {
   }
 }
 
+// Short chats may not fill the viewport, so no scroll event ever fires.
+// Keep pulling older pages until the list is scrollable or history ends.
+const fillViewport = () => {
+  nextTick(() => {
+    const el = messagesRef.value
+    const chatId = tg.activeChatId
+    if (!el || !chatId || !stickToBottom.value) return
+    if (el.scrollHeight <= el.clientHeight + 120) {
+      tg.loadMoreHistory(chatId)
+    }
+  })
+}
+
 const onPreview = (url: string) => {
   previewImageUrl.value = url
 }
@@ -125,6 +138,7 @@ watch(
   () => tg.activeMessages.length,
   () => {
     if (stickToBottom.value) scrollToBottom(false)
+    fillViewport()
   }
 )
 

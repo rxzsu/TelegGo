@@ -117,6 +117,7 @@ export const useTelegramStore = defineStore('telegram', () => {
   const loadingHistory = new Set<string>()
   const historyExhausted = new Set<string>()
   const historyRequestLimit = new Map<string, number>()
+  const pendingHistory: string[] = []
 
   let initialized = false
   let initPromise: Promise<void> | null = null
@@ -584,8 +585,26 @@ export const useTelegramStore = defineStore('telegram', () => {
 
       case 'messages': {
         const arr = u.messages as any[] | undefined
-        if (!arr || arr.length === 0) return
+        if (!arr || arr.length === 0) {
+          const pending = pendingHistory.shift()
+          if (pending) {
+            loadingHistory.delete(pending)
+            historyRequestLimit.delete(pending)
+          }
+          return
+        }
         const chatId = arr[0].chat_id
+        const rawTopicId = arr[0].topic_id ? toTopicId(arr[0].topic_id) ?? null : null
+        const key = historyKey(chatId, rawTopicId)
+        const requested = historyRequestLimit.get(key)
+        historyRequestLimit.delete(key)
+        loadingHistory.delete(key)
+        const pendingIndex = pendingHistory.indexOf(key)
+        if (pendingIndex >= 0) pendingHistory.splice(pendingIndex, 1)
+        if (requested !== undefined && arr.length < requested) {
+          historyExhausted.add(key)
+        }
+
         const mapped = arr
           .map((m) => {
             try {
@@ -597,14 +616,6 @@ export const useTelegramStore = defineStore('telegram', () => {
           })
           .filter((m): m is MessageItem => m !== null)
         if (mapped.length === 0) return
-        const topicId = mapped[0].topicId ?? null
-        const key = historyKey(chatId, topicId)
-        const requested = historyRequestLimit.get(key)
-        historyRequestLimit.delete(key)
-        loadingHistory.delete(key)
-        if (requested !== undefined && arr.length < requested) {
-          historyExhausted.add(key)
-        }
 
         const existing = messages.value[chatId] ?? []
         const seen = new Set(existing.map((x) => x.id))
@@ -721,6 +732,7 @@ export const useTelegramStore = defineStore('telegram', () => {
     if (fromMessageId === 0) historyExhausted.delete(key)
     loadingHistory.add(key)
     historyRequestLimit.set(key, limit)
+    pendingHistory.push(key)
     if (topicId) {
       tdlib.getMessageThreadHistory({
         chat_id: chatId,
@@ -743,8 +755,10 @@ export const useTelegramStore = defineStore('telegram', () => {
     setTimeout(() => {
       if (loadingHistory.delete(key)) {
         historyRequestLimit.delete(key)
+        const index = pendingHistory.indexOf(key)
+        if (index >= 0) pendingHistory.splice(index, 1)
       }
-    }, 10000)
+    }, 4000)
   }
 
   function showPhoneAuth() {
